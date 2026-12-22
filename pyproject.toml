@@ -1,0 +1,15 @@
+[project]
+name = "assistente-residencial-aurora"
+version = "1.0.0"
+description = "Assistente virtual do Residencial Aurora com Google ADK, exposto por uma API"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-adk==2.9.1",
+    "fastapi",
+    "python-dotenv",
+    "uvicorn",
+]
+
+[tool.uv]
+package = false
