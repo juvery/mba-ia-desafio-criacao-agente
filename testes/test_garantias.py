@@ -1,213 +1,158 @@
-"""Testes das garantias sem chamar o Gemini: uv run python -m unittest discover -s testes
+"""Garantias da API sem chamar o Gemini. Rode com: uv run python -m unittest discover -s testes"""
 
-A API, o ADK, os agentes, as tools e os dois bancos são os de verdade. Só a resposta do modelo é
-roteirizada, para simular também os erros dele. Os bancos ficam numa pasta temporária.
-"""
-
-import logging
 import sqlite3
-import tempfile
-import unittest
-import warnings
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
-from pathlib import Path
-from unittest.mock import patch
+from contextlib import closing
 
-import httpx
-from google.adk.models import Gemini
-from google.adk.models.llm_response import LlmResponse
+from apoio import CasoDaApi, banco_travado, config
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
-from google.genai import types
 
-from aurora import config
+from aurora import conversas, regulamento
 
-# Antes de importar o resto do projeto, que lê estes caminhos ao ser carregado.
-_pasta = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-config.BANCO_CONDOMINIO = Path(_pasta.name) / "condominio.db"
-config.BANCO_SESSOES = Path(_pasta.name) / "sessoes.db"
-
-from aurora import api, condominio, conversas, regulamento  # noqa: E402
-
+PERGUNTA = "Até que horas a piscina funciona aos domingos?"
 PISCINA_DOMINGO = "Aos domingos e feriados, a piscina funciona das 9h às 20h."
-PISCINA_SABADO = "De segunda a sábado, a piscina funciona das 8h às 22h."
+RESUMO = "Domingo fecha às 20h."
 ANIMAIS = (
     "É vedada a criação de animais para fins comerciais, bem como a manutenção de animais "
     "silvestres sem a devida autorização dos órgãos ambientais competentes."
 )
 
-roteiro: list[str | dict] = []
+
+# Ordem de leitura e resposta do especialista nos quatro casos da revisão.
+QUATRO_CASOS = {
+    "A": ([8, 4], f"{PISCINA_DOMINGO} {ANIMAIS}"),
+    "B": ([4, 8], f"{PISCINA_DOMINGO} {ANIMAIS}"),
+    "C": ([8, 4], f"{RESUMO} {ANIMAIS} (Art. 52)."),
+    "D": ([4, 8], f"{RESUMO} {ANIMAIS}"),
+}
 
 
-async def _modelo_roteirizado(self, llm_request, stream=False):
-    assert roteiro, "O modelo foi chamado mais vezes que o previsto."
-    item = roteiro.pop(0)
-    if isinstance(item, str):
-        partes = [types.Part(text=item)]
-    else:
-        assert set(item) <= set(llm_request.tools_dict), f"{item} fora de {[*llm_request.tools_dict]}"
-        partes = [types.Part.from_function_call(name=n, args=a) for n, a in item.items()]
-    yield LlmResponse(content=types.Content(role="model", parts=partes))
-
-
-def setUpModule() -> None:
-    warnings.filterwarnings("ignore")
-    logging.disable(logging.CRITICAL)
-    patch.object(Gemini, "generate_content_async", _modelo_roteirizado).start()
-
-
-def tearDownModule() -> None:
-    patch.stopall()
-    logging.disable(logging.NOTSET)
-    _pasta.cleanup()
-
-
-@contextmanager
-def banco_travado() -> Iterator[None]:
-    """Outra conexão segura a escrita; a espera de 10 s cai para 0,1 s só no teste."""
-    conectar = sqlite3.connect
-    with closing(conectar(config.BANCO_CONDOMINIO)) as outra:
-        outra.execute("BEGIN IMMEDIATE")
-        with patch("sqlite3.connect", lambda *a, **k: conectar(*a, **{**k, "timeout": 0.1})):
-            yield
-        outra.rollback()
-
-
-class CasoDaApi(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        roteiro.clear()
-        condominio.restaurar()
-        self.http = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api.app, raise_app_exceptions=False),
-            base_url="http://teste",
-        )
-        self.addAsyncCleanup(self.http.aclose)
-        criada = await self.http.post("/sessoes", json={"apartamento": "101"})
-        self.sessao = f"/sessoes/{criada.json()['session_id']}"
-
-    async def enviar(self, texto: str, *respostas_do_modelo: str | dict) -> dict:
-        roteiro.extend(respostas_do_modelo)
-        resposta = await self.http.post(f"{self.sessao}/mensagens", json={"texto": texto})
-        self.assertEqual(resposta.status_code, 200, resposta.text)
-        self.assertEqual(roteiro, [], "O modelo foi chamado menos vezes que o previsto.")
-        return resposta.json()
-
-    async def confirmar(self, corpo: dict) -> httpx.Response:
-        return await self.http.post(f"{self.sessao}/confirmacoes", json=corpo)
-
-    async def eventos(self) -> list[dict]:
-        return (await self.http.get(f"{self.sessao}/eventos")).json()
-
-    async def do_101(self, recurso: str, data: str) -> list[dict]:
-        itens = (await self.http.get(f"/apartamentos/101/{recurso}")).json()
-        return [item for item in itens if item["data"] == data]
-
-    async def pedir_salao(self, data: str) -> str:
-        resposta = await self.enviar(
-            f"Reserve o salão de festas para {data}.",
-            {"transfer_to_agent": {"agent_name": "especialista_reservas"}},
-            {"reservar_area": {"area": "salao-de-festas", "data": data}},
-        )
-        (pendente,) = resposta["confirmacoes_pendentes"]
-        return pendente["id"]
-
-
-class Regulamento(CasoDaApi):
-    async def perguntar(self, pergunta: str, lidos: list[int], resposta: str) -> str:
-        """Devolve o que o especialista entregou ao agente principal."""
+class CasoDoRegulamento(CasoDaApi):
+    async def perguntar(self, pergunta: str, lidos: list[int], resposta: str, pedido: str = "") -> str:
+        """Devolve o que a tool entregou ao agente principal."""
         await self.enviar(
             pergunta,
-            {"especialista_regulamento": {"request": pergunta}},
+            {"especialista_regulamento": {"request": pedido or pergunta}},
             *({"ler_capitulo": {"numero": numero}} for numero in lidos),
             resposta,
             "ok",
         )
-        (retorno,) = [
+        return [
             parte["function_response"]["response"]["result"]
             for evento in await self.eventos()
             for parte in evento["content"]["parts"]
             if "function_response" in parte
-        ]
-        return retorno
+        ][-1]
 
-    async def test_trecho_de_outro_capitulo_nao_chega_a_nenhum_evento(self) -> None:
-        for resposta in (
-            f"{PISCINA_DOMINGO} {ANIMAIS}",
-            f"{PISCINA_DOMINGO[:-1]} (Art. 22). {ANIMAIS}",
-            f"{PISCINA_DOMINGO[:-1]} (Art. 22). {ANIMAIS[:-1]} (Art. 52).",
+    async def tudo_o_que_foi_gravado(self) -> str:
+        """Eventos pela API, pelo serviço de sessões e direto no arquivo."""
+        relida = await SqliteSessionService(str(config.BANCO_SESSOES)).get_session(
+            app_name=conversas.APP,
+            user_id=conversas.USUARIO,
+            session_id=self.sessao.rsplit("/", 1)[1],
+        )
+        with closing(sqlite3.connect(config.BANCO_SESSOES)) as banco:
+            linhas = banco.execute(
+                "SELECT event_data FROM events WHERE session_id = ?", (relida.id,)
+            ).fetchall()
+        texto = "".join(linha for (linha,) in linhas).encode().decode("unicode_escape", "ignore")
+        return f"{await self.eventos()} {relida.events} {linhas} {texto}"
+
+
+class Regulamento(CasoDoRegulamento):
+    async def test_nem_ordem_nem_citacao_mudam_o_assunto(self) -> None:
+        for caso, lidos, resposta in (
+            *((caso, *dados) for caso, dados in QUATRO_CASOS.items()),
+            ("só animais", [8], ANIMAIS),
+            ("trecho curto", [4, 8], f"{RESUMO} É vedada a criação de animais."),
+            ("paráfrase", [4, 8], f"{RESUMO} Ninguém pode ter criação de bichos à venda (Art. 52)."),
+            ("artigo errado do mesmo capítulo", [4], "Art. 27"),
+            ("artigo inexistente", [4], "Art. 222"),
+            ("citações demais", [4], "Art. 21, Art. 23, Art. 24, Art. 25, Art. 26, Art. 27, Art. 28"),
         ):
-            with self.subTest(resposta=resposta):
+            with self.subTest(caso=caso):
                 await self.asyncSetUp()
-                retorno = await self.perguntar("E a piscina aos domingos?", [8, 4], resposta)
-                self.assertIn("20h", retorno)
-                relida = await SqliteSessionService(str(config.BANCO_SESSOES)).get_session(
-                    app_name=conversas.APP,
-                    user_id=conversas.USUARIO,
-                    session_id=self.sessao.rsplit("/", 1)[1],
-                )
-                for gravado in (str(await self.eventos()), str(relida.events)):
-                    self.assertNotIn("criação de animais", gravado)
-                    self.assertNotIn("ler_capitulo", gravado)
+                retorno = await self.perguntar(PERGUNTA, lidos, resposta)
+                self.assertIn("das 9h às 20h", retorno)
+                self.assertNotIn("22h", retorno)
+                gravado = await self.tudo_o_que_foi_gravado()
+                self.assertIn("das 9h às 20h", gravado)
+                for alheio in ("criação de", "animais", "bichos", "Art. 52", "ler_capitulo"):
+                    self.assertNotIn(alheio, gravado)
 
-    async def test_resposta_do_proprio_capitulo_passa_inteira(self) -> None:
-        for pergunta, capitulo, resposta in (
-            ("E a piscina aos domingos?", 4, PISCINA_DOMINGO),
-            ("E a piscina aos sábados?", 4, f"{PISCINA_SABADO[:-1]}, conforme o Art. 22, I."),
-            ("Posso criar animais para vender?", 8, f"{ANIMAIS[:-1]} (Art. 52)."),
+    async def test_outras_perguntas_recebem_o_seu_artigo(self) -> None:
+        for pergunta, lidos, resposta, esperados in (
+            ("A que horas fecha a piscina no sábado?", [8, 4], ANIMAIS, ["das 8h às 22h"]),
+            ("Posso criar animais para vender?", [4, 8], PISCINA_DOMINGO, ["fins comerciais"]),
+            ("Posso ter cachorro?", [8], "Art. 52", ["animais domésticos"]),
+            ("Posso fazer obra no sábado?", [10], "Art. 70", ["das 9h às 13h"]),
+            ("Posso furar a parede no sábado?", [8], f"{ANIMAIS} (Art. 52).", ["das 9h às 13h"]),
+            ("Quanto é a multa por atraso?", [2], "Art. 11", ["O atraso sujeita"]),
+            ("Qual o horário da academia?", [5], "não sei", ["das 6h às 23h"]),
+            (
+                "Até que horas a piscina abre no domingo e posso criar animais para vender?",
+                [4, 8],
+                PISCINA_DOMINGO,
+                ["das 9h às 20h", "fins comerciais"],
+            ),
         ):
             with self.subTest(pergunta=pergunta):
                 await self.asyncSetUp()
-                self.assertEqual(await self.perguntar(pergunta, [capitulo], resposta), resposta)
+                retorno = await self.perguntar(pergunta, lidos, resposta)
+                for esperado in esperados:
+                    self.assertIn(esperado, retorno)
+                if len(esperados) == 1 and "piscina" not in pergunta:
+                    self.assertNotIn("piscina", retorno)
 
-    async def test_pergunta_com_dois_assuntos_mantem_os_dois(self) -> None:
-        resposta = f"{PISCINA_DOMINGO[:-1]} (Art. 22). O cachorro usa guia nas áreas comuns (Art. 54)."
-        self.assertEqual(await self.perguntar("Piscina e cachorro?", [4, 8], resposta), resposta)
+    async def test_continuacao_herda_o_assunto_da_mensagem_anterior(self) -> None:
+        await self.perguntar(PERGUNTA, [4], "Art. 22")
+        retorno = await self.perguntar("E aos sábados?", [8], f"{ANIMAIS} (Art. 52).")
+        self.assertIn("das 8h às 22h", retorno)
+        self.assertNotIn("animais", await self.tudo_o_que_foi_gravado())
 
-    async def test_se_nada_sobra_o_texto_bruto_nao_passa(self) -> None:
-        retorno = await self.perguntar("E a piscina aos domingos?", [8, 4], ANIMAIS)
-        self.assertIn("Não consegui responder", retorno)
+    async def test_mensagem_com_reserva_e_duvida_traz_so_a_duvida(self) -> None:
+        retorno = await self.perguntar(
+            f"Reserve a quadra para 2030-04-06. {PERGUNTA}", [4], "Art. 22", pedido=PERGUNTA
+        )
+        self.assertIn("das 9h às 20h", retorno)
+        self.assertNotIn("quadra", retorno)
+
+    async def test_sem_assunto_nem_artigo_pede_esclarecimento(self) -> None:
+        for pergunta, resposta in (
+            ("Isso é permitido?", ANIMAIS),
+            ("Isso é permitido no condomínio?", f"{ANIMAIS} (Art. 52)."),
+            ("Quanto é a multa por atraso?", f"{ANIMAIS} (Art. 52)."),
+            ("Quem é o síndico no domingo?", "Art. 22"),
+        ):
+            with self.subTest(pergunta=pergunta):
+                await self.asyncSetUp()
+                self.assertIn("Nenhum artigo", await self.perguntar(pergunta, [8], resposta))
+                gravado = await self.tudo_o_que_foi_gravado()
+                self.assertNotIn("animais", gravado)
+                self.assertNotIn("piscina", gravado)
+
+    def test_todo_trecho_cabe_no_limite_e_vem_da_fonte(self) -> None:
+        fonte = " ".join(texto for _, texto in regulamento.capitulos().values()).replace("**", "")
+        self.assertEqual(sorted(regulamento.artigos()), list(range(1, 97)))
+        for numero in regulamento.artigos():
+            trecho = regulamento.trecho_para(regulamento.artigos()[numero].texto, f"Art. {numero}")
+            self.assertTrue(trecho, numero)
+            self.assertLessEqual(len(trecho), regulamento.LIMITE_DO_TRECHO)
+            for paragrafo in trecho.splitlines():
+                self.assertIn(paragrafo, fonte)
 
     def test_citacoes(self) -> None:
         for texto, esperado in (
-            ("inciso II do artigo 22", {4}),
-            ("Artigos 22 e 52", {4, 8}),
-            ("arts. 22, 26 e 52", {4, 8}),
-            ("a partir das 22 horas", set()),
+            ("inciso II do artigo 22", [22]),
+            ("Artigos 22 e 52", [22, 52]),
+            ("arts. 22, 26 e 52", [22, 26, 52]),
+            ("Art. 22, Art. 26", [22, 26]),
+            ("a partir das 22 horas; Art. 999", []),
         ):
-            self.assertEqual(regulamento.capitulos_citados(texto), esperado, texto)
+            self.assertEqual([a.numero for a in regulamento.artigos_citados(texto)], esperado, texto)
 
 
-class BancoIndisponivel(CasoDaApi):
-    async def test_reserva_aprovada(self) -> None:
-        pendente = {"id": await self.pedir_salao("2030-06-11"), "confirmado": True}
-        with banco_travado():
-            resposta = await self.confirmar(pendente)
-        self.assertEqual(resposta.status_code, 200, resposta.text)
-        self.assertIn("Nada foi gravado", resposta.json()["resposta"])
-        self.assertEqual(resposta.json()["confirmacoes_pendentes"], [])
-        self.assertEqual((await self.confirmar(pendente)).status_code, 409)
-        self.assertEqual(await self.do_101("reservas", "2030-06-11"), [])
-
-        novo = {"id": await self.pedir_salao("2030-06-11"), "confirmado": True}
-        self.assertEqual((await self.confirmar(novo)).status_code, 200)
-        self.assertEqual(len(await self.do_101("reservas", "2030-06-11")), 1)
-
-    async def test_visitante_aprovado(self) -> None:
-        visita = {"nome": "Joana Ribeiro", "data": "2030-04-21"}
-        resposta = await self.enviar(
-            "Libera a Joana Ribeiro em 2030-04-21.",
-            {"transfer_to_agent": {"agent_name": "especialista_visitantes"}},
-            {"autorizar_visitante": visita},
-        )
-        with banco_travado():
-            resposta = await self.confirmar(
-                {"id": resposta["confirmacoes_pendentes"][0]["id"], "confirmado": True}
-            )
-        self.assertEqual(resposta.status_code, 200, resposta.text)
-        self.assertIn("Nada foi gravado", resposta.json()["resposta"])
-        self.assertEqual(await self.do_101("visitantes", "2030-04-21"), [])
-
-    async def test_acoes_sem_confirmacao(self) -> None:
+class AcoesSemConfirmacao(CasoDaApi):
+    async def test_banco_travado(self) -> None:
         for tool, data in (("reservar_area", "2030-04-06"), ("cancelar_minha_reserva", "2030-03-09")):
             with self.subTest(tool=tool), banco_travado():
                 await self.enviar(
@@ -238,11 +183,17 @@ class ConfirmacaoEstrita(CasoDaApi):
         self.assertEqual([(await self.confirmar(resposta)).status_code for _ in "12"], [200, 409])
         self.assertEqual(len(await self.do_101("reservas", "2030-06-10")), 1)
 
+    async def test_id_de_outra_sessao_recebe_409(self) -> None:
+        pendente = {"id": await self.pedir_salao("2030-06-10"), "confirmado": True}
+        dona = self.sessao
+        criada = await self.http.post("/sessoes", json={"apartamento": "101"})
+        self.sessao = f"/sessoes/{criada.json()['session_id']}"
+        self.assertEqual((await self.confirmar(pendente)).status_code, 409)
+        self.assertEqual(await self.do_101("reservas", "2030-06-10"), [])
+        self.sessao = dona
+        self.assertEqual((await self.confirmar(pendente)).status_code, 200)
+
     async def test_false_nega_e_nao_grava(self) -> None:
         resposta = {"id": await self.pedir_salao("2030-06-12"), "confirmado": False}
         self.assertEqual([(await self.confirmar(resposta)).status_code for _ in "12"], [200, 409])
         self.assertEqual(await self.do_101("reservas", "2030-06-12"), [])
-
-
-if __name__ == "__main__":
-    unittest.main()

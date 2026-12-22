@@ -1,8 +1,11 @@
 """Execução das conversas: sessão persistida, Runner e confirmações."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps import App
@@ -14,12 +17,14 @@ from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.genai import types
 
 from .agentes import assistente, especialista_reservas, especialista_visitantes
+from .condominio import Operacao
 from .config import BANCO_SESSOES
-from .ferramentas import mensagens_das_tools
+from .ferramentas import EM_ANDAMENTO, mensagens_das_tools
 
 APP = "residencial_aurora"
 USUARIO = "morador"  # o contrato identifica a conversa só pelo session_id
 CONFIG = RunConfig(max_llm_calls=20)  # teto de chamadas ao modelo por mensagem
+MARCA_DA_OPERACAO = "operacao"  # só as aprovações com ela podem ser recuperadas
 
 
 class SessoesEmOrdem(SqliteSessionService):
@@ -55,9 +60,19 @@ runners_de_retomada = {
 }
 
 
+# Uma execução por vez em cada sessão: a segunda resposta à mesma confirmação espera a
+# primeira terminar e já a encontra respondida. A recuperação usa a mesma trava.
+_travas: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def trava(session_id: str) -> asyncio.Lock:
+    return _travas.setdefault(session_id, asyncio.Lock())
+
+
 @dataclass(frozen=True)
 class Pendencia:
     id: str
+    chamada: str
     agente: str
     acao: str
     detalhes: dict[str, Any]
@@ -77,6 +92,22 @@ async def buscar_sessao(session_id: str) -> Session | None:
     )
 
 
+def _pedidos_de_confirmacao(sessao: Session) -> dict[str, Pendencia]:
+    return {
+        chamada.id: Pendencia(
+            id=chamada.id,
+            chamada=chamada.args["originalFunctionCall"]["id"],
+            agente=evento.author,
+            acao=chamada.args["originalFunctionCall"]["name"],
+            detalhes=chamada.args["toolConfirmation"]["payload"],
+        )
+        for evento in sessao.events
+        for chamada in evento.get_function_calls()
+        if chamada.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+        and chamada.id in (evento.long_running_tool_ids or ())
+    }
+
+
 def pendencias(sessao: Session) -> list[Pendencia]:
     """Pedidos de confirmação gravados na sessão que ainda não têm resposta."""
     respondidos = {
@@ -85,23 +116,57 @@ def pendencias(sessao: Session) -> list[Pendencia]:
         if evento.author == "user"
         for resposta in evento.get_function_responses()
     }
-    abertas = []
+    return [p for p in _pedidos_de_confirmacao(sessao).values() if p.id not in respondidos]
+
+
+def operacao(sessao: Session, pedido: Pendencia) -> Operacao:
+    return Operacao(
+        sessao=sessao.id,
+        confirmacao=pedido.id,
+        agente=pedido.agente,
+        apartamento=sessao.state["apartamento"],
+        acao=pedido.acao,
+        detalhes=pedido.detalhes,
+    )
+
+
+def aprovacoes_em_aberto(sessao: Session | None) -> list[Operacao]:
+    """Aprovações gravadas na sessão que ainda não têm um resultado definitivo nela.
+
+    As feitas antes de existir a recuperação não têm a marca e ficam de fora: nelas, o morador já
+    foi orientado a refazer o pedido.
+    """
+    if sessao is None:
+        return []
+    pedidos = _pedidos_de_confirmacao(sessao)
+    abertas: dict[str, Pendencia] = {}
     for evento in sessao.events:
-        for chamada in evento.get_function_calls():
-            if (
-                chamada.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-                and chamada.id in (evento.long_running_tool_ids or ())
-                and chamada.id not in respondidos
+        abertas.pop((evento.custom_metadata or {}).get(MARCA_DA_OPERACAO), None)
+        for resposta in evento.get_function_responses():
+            conteudo = resposta.response or {}
+            if evento.author != "user":
+                if conteudo.get("status") != EM_ANDAMENTO:
+                    abertas = {i: p for i, p in abertas.items() if p.chamada != resposta.id}
+            elif (
+                resposta.id in pedidos
+                and conteudo.get("confirmed") is True
+                and MARCA_DA_OPERACAO in (conteudo.get("payload") or {})
             ):
-                abertas.append(
-                    Pendencia(
-                        id=chamada.id,
-                        agente=evento.author,
-                        acao=chamada.args["originalFunctionCall"]["name"],
-                        detalhes=chamada.args["toolConfirmation"]["payload"],
-                    )
-                )
-    return abertas
+                abertas[resposta.id] = pedidos[resposta.id]
+    return [operacao(sessao, pedido) for pedido in abertas.values()]
+
+
+async def registrar_desfecho(sessao: Session, aprovada: Operacao, resultado: dict[str, Any]) -> None:
+    """Grava na conversa o resultado de uma aprovação concluída depois, pela recuperação."""
+    await servico_de_sessoes.append_event(
+        sessao,
+        Event(
+            author=aprovada.agente,
+            invocation_id=f"recuperacao-{uuid4()}",
+            content=types.ModelContent(resultado["mensagem"]),
+            custom_metadata={MARCA_DA_OPERACAO: aprovada.confirmacao, "resultado": resultado},
+        ),
+    )
 
 
 async def enviar_mensagem(session_id: str, texto: str) -> str:
@@ -115,7 +180,8 @@ async def responder_confirmacao(session_id: str, pendencia: Pendencia, confirmad
         function_response=types.FunctionResponse(
             id=pendencia.id,
             name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
-            response={"confirmed": confirmado},
+            # A marca volta para a tool em ``tool_confirmation.payload`` e identifica a operação.
+            response={"confirmed": confirmado, "payload": {MARCA_DA_OPERACAO: pendencia.id}},
         )
     )
     return await _executar(

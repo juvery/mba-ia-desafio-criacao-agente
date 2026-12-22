@@ -15,8 +15,10 @@ from google.genai import types
 from . import condominio, ferramentas, regulamento
 from .config import MODELO_ESPECIALISTAS, MODELO_PRINCIPAL
 
-LIMITE_RESPOSTA_REGULAMENTO = 1500  # caracteres que podem voltar para a sessão
-SEM_RESPOSTA_SEGURA = "Não consegui responder só com o assunto perguntado. Peça para reformular a pergunta."
+SEM_TRECHO = (
+    "Nenhum artigo do regulamento foi localizado para esta pergunta. Peça ao morador que diga qual"
+    " área ou regra quer consultar."
+)
 
 
 def _modelo(nome: str) -> Gemini:
@@ -58,42 +60,37 @@ def _destacar_pedido_atual(callback_context: CallbackContext, llm_request: LlmRe
     ultimo = llm_request.contents[-1]
     if any(parte.function_response for parte in ultimo.parts or []):
         return  # o modelo já está no meio do pedido, lendo o resultado de uma tool
-    texto = "".join(parte.text or "" for parte in pedido.parts or [])
-    llm_request.contents.append(types.UserContent(f"Pedido atual, o único a atender agora:\n{texto}"))
+    llm_request.contents.append(
+        types.UserContent(f"Pedido atual, o único a atender agora:\n{_texto(pedido)}")
+    )
 
 
-def _filtrar_regulamento(
-    callback_context: CallbackContext, llm_response: LlmResponse
-) -> LlmResponse | None:
-    """Tira da resposta do especialista os trechos copiados de capítulos de outro assunto.
-
-    Roda na sessão descartável do especialista, antes de o texto voltar ao agente principal:
-    nenhum evento da sessão do morador chega a receber a resposta sem filtro.
-    """
-    partes = llm_response.content.parts if llm_response.content else None
-    texto = "".join(p.text for p in partes or [] if p.text and not p.thought)
-    if not texto:
-        return None
-    lidos = [
-        chamada.args.get("numero")
-        for evento in callback_context.session.events
-        for chamada in evento.get_function_calls()
-    ]
-    filtrado = regulamento.sem_copias_alheias(texto, lidos[-1] if lidos else None)
-    if filtrado == texto.strip():
-        return None
-    outras = [p for p in partes if p.thought or not p.text]
-    llm_response.content.parts = [*outras, types.Part(text=filtrado or SEM_RESPOSTA_SEGURA)]
-    return llm_response
+def _texto(conteudo: types.Content | None) -> str:
+    return "".join(parte.text or "" for parte in (conteudo.parts if conteudo else None) or [])
 
 
-def _limitar_regulamento(
+def _so_o_assunto_perguntado(
     tool: BaseTool, args: dict, tool_context: ToolContext, tool_response: object
 ) -> str | None:
-    """Limita em código quanto do regulamento uma resposta pode levar para a sessão."""
-    if tool.name != "especialista_regulamento" or len(str(tool_response)) <= LIMITE_RESPOSTA_REGULAMENTO:
+    """Troca a resposta do especialista pelos artigos que tratam da pergunta do morador.
+
+    Roda depois da sessão descartável do especialista e antes de o ADK montar o evento: o que ele
+    leu ou escreveu nunca é gravado na conversa. O assunto vem da mensagem do morador.
+    """
+    if tool.name != "especialista_regulamento":
         return None
-    return str(tool_response)[:LIMITE_RESPOSTA_REGULAMENTO] + "… (resposta resumida pelo sistema)"
+    anteriores = (
+        _texto(evento.content)
+        for evento in reversed(tool_context.session.events)
+        if evento.author == "user" and evento.invocation_id != tool_context.invocation_id
+    )
+    trecho = regulamento.trecho_para(
+        pergunta=_texto(tool_context.user_content),
+        indicacao=str(tool_response),
+        pedido=str(args.get("request", "")),
+        anteriores=[texto for texto in anteriores if texto],
+    )
+    return trecho or SEM_TRECHO
 
 
 REGRAS_COMUNS = """
@@ -202,23 +199,22 @@ especialista_regulamento = LlmAgent(
     name="especialista_regulamento",
     model=_modelo(MODELO_ESPECIALISTAS),
     description=(
-        "Responde dúvidas sobre o regulamento interno: horários, regras de uso, silêncio, "
+        "Localiza no regulamento interno os artigos sobre horários, regras de uso, silêncio, "
         "animais, mudanças, obras, garagem, lixo, multas. Envie a pergunta completa."
     ),
     instruction=f"""
-Você responde dúvidas sobre o regulamento interno do Residencial Aurora.
+Você localiza no regulamento interno do Residencial Aurora os artigos que respondem a uma dúvida.
 
 Índice do regulamento:
 {regulamento.indice()}
 
 - Escolha pelo índice o capítulo que trata do assunto e leia-o com ler_capitulo antes de
   responder. Leia outro só se o primeiro não tiver a resposta.
-- Responda só o que foi perguntado, com as suas palavras, em até três frases, citando o artigo.
-  Não copie trechos longos nem cite assuntos que não foram perguntados.
-- Se o regulamento não tratar do assunto, diga isso. Não invente.
+- Responda só com os artigos que respondem à pergunta, no máximo três, neste formato: Art. 7,
+  Art. 8. O sistema entrega o texto deles; não copie nem explique nada.
+- Se nenhum artigo tratar do assunto, responda: nenhum artigo.
 """,
     tools=[ferramentas.ler_capitulo],
-    after_model_callback=_filtrar_regulamento,
 )
 
 assistente = LlmAgent(
@@ -233,7 +229,9 @@ conta própria: encaminha cada mensagem a quem resolve.
   especialista_reservas.
 - Visitantes (autorizar, listar): transfira para especialista_visitantes.
 - Dúvidas sobre regras, horários e funcionamento do condomínio: chame a tool
-  especialista_regulamento com a pergunta completa e repasse a resposta, com os horários.
+  especialista_regulamento com a pergunta completa. Ela devolve artigos do regulamento: responda
+  com as suas palavras só o que foi perguntado, com os horários. Se os artigos não responderem,
+  diga que o regulamento não trata disso.
 - Mensagem que mistura regulamento com reservas ou visitantes: resolva primeiro a parte do
   regulamento e depois transfira.
 - Encaminhe também pedidos que pareçam repetidos: a situação pode ter mudado. Não responda
@@ -242,5 +240,5 @@ conta própria: encaminha cada mensagem a quem resolve.
 """),
     sub_agents=[especialista_reservas, especialista_visitantes],
     tools=[AgentTool(especialista_regulamento)],
-    after_tool_callback=_limitar_regulamento,
+    after_tool_callback=_so_o_assunto_perguntado,
 )

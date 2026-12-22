@@ -5,14 +5,17 @@ As regras que não podem depender do modelo ficam aqui, no esquema do banco:
 - ``uma_reserva_por_area_e_data``: índice único parcial que impede duas reservas
   ativas para a mesma área e data, no instante da gravação;
 - ``codigo`` como chave primária: reservas canceladas mudam de status e nunca são
-  apagadas, então um código nunca se repete.
+  apagadas, então um código nunca se repete;
+- ``operacoes``: o resultado de cada ação aprovada, gravado na mesma transação da ação. A chave
+  é a confirmação respondida, então repetir a execução devolve o resultado, sem novo efeito.
 """
 
 import json
 import secrets
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
@@ -34,11 +37,36 @@ CREATE TABLE IF NOT EXISTS visitantes (
     data        TEXT NOT NULL,
     UNIQUE (apartamento, nome, data)
 );
+CREATE TABLE IF NOT EXISTS operacoes (
+    sessao      TEXT NOT NULL,
+    confirmacao TEXT NOT NULL,
+    apartamento TEXT NOT NULL,
+    acao        TEXT NOT NULL,
+    detalhes    TEXT NOT NULL,
+    resultado   TEXT NOT NULL,
+    PRIMARY KEY (sessao, confirmacao)
+);
 """
 
 
 class DataOcupada(Exception):
     """A área já tem uma reserva ativa na data."""
+
+
+@dataclass(frozen=True)
+class Operacao:
+    """Ação aprovada: quem aprovou, em qual confirmação, e exatamente o que foi mostrado."""
+
+    sessao: str
+    confirmacao: str
+    agente: str
+    apartamento: str
+    acao: str
+    detalhes: dict[str, Any]
+
+    @property
+    def chave(self) -> tuple[str, str]:
+        return self.sessao, self.confirmacao
 
 
 def _ler_json(nome: str) -> list[dict[str, Any]]:
@@ -87,13 +115,13 @@ def _carregar_estado_inicial(conexao: sqlite3.Connection) -> None:
 
 
 def preparar() -> None:
-    """Cria o banco com o estado inicial só se ele ainda não existir."""
+    """Cria o que falta no banco; o estado inicial só entra se ele ainda não existir."""
     with _transacao() as conexao:
         existe = conexao.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reservas'"
         ).fetchone()
+        _criar_esquema(conexao)  # bases anteriores ganham a tabela de operações
         if not existe:
-            _criar_esquema(conexao)
             _carregar_estado_inicial(conexao)
 
 
@@ -101,6 +129,7 @@ def restaurar() -> None:
     """Volta reservas e visitantes ao estado dos arquivos de ``dados/``."""
     with _transacao() as conexao:
         _criar_esquema(conexao)
+        conexao.execute("DELETE FROM operacoes")
         conexao.execute("DELETE FROM reservas")
         conexao.execute("DELETE FROM visitantes")
         _carregar_estado_inicial(conexao)
@@ -143,20 +172,22 @@ def data_livre(area: str, data: str) -> bool:
 
 
 def reservar(apartamento: str, area: str, data: str) -> str:
-    """Grava a reserva e devolve o código, ou levanta ``DataOcupada``.
+    """Grava a reserva e devolve o código, ou levanta ``DataOcupada``."""
+    with _transacao() as conexao:
+        return inserir_reserva(conexao, apartamento, area, data)
 
-    Não confere a agenda antes: quem decide é o índice único, dentro do INSERT.
-    """
+
+def inserir_reserva(conexao: sqlite3.Connection, apartamento: str, area: str, data: str) -> str:
+    """Não confere a agenda antes: quem decide é o índice único, dentro do INSERT."""
     while True:
         codigo = f"RSV-{secrets.token_hex(4).upper()}"
         try:
-            with _transacao() as conexao:
-                conexao.execute(
-                    "INSERT INTO reservas (codigo, apartamento, area, data) VALUES (?, ?, ?, ?)",
-                    (codigo, apartamento, area, data),
-                )
+            conexao.execute(
+                "INSERT INTO reservas (codigo, apartamento, area, data) VALUES (?, ?, ?, ?)",
+                (codigo, apartamento, area, data),
+            )
             return codigo
-        except sqlite3.IntegrityError as erro:
+        except sqlite3.IntegrityError as erro:  # desfaz só o INSERT; a transação continua
             if erro.sqlite_errorname == "SQLITE_CONSTRAINT_PRIMARYKEY":
                 continue  # código já usado, inclusive por reserva cancelada: sorteia outro
             if erro.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
@@ -164,8 +195,13 @@ def reservar(apartamento: str, area: str, data: str) -> str:
             raise
 
 
-def cancelar(apartamento: str, area: str, data: str) -> str | None:
-    """Cancela a reserva se ela for do apartamento; devolve o código ou ``None``."""
+def cancelar(
+    apartamento: str, area: str, data: str, desistencias: Iterable[tuple[Operacao, dict[str, Any]]] = ()
+) -> tuple[str | None, int]:
+    """Cancela a reserva do apartamento e encerra aprovações dela que ainda não foram gravadas.
+
+    Devolve o código cancelado, ou ``None``, e quantas aprovações foram encerradas.
+    """
     with _transacao() as conexao:
         linha = conexao.execute(
             "UPDATE reservas SET status = 'cancelada'"
@@ -173,13 +209,45 @@ def cancelar(apartamento: str, area: str, data: str) -> str | None:
             " RETURNING codigo",
             (apartamento, area, data),
         ).fetchone()
-    return linha["codigo"] if linha else None
+        encerradas = sum(_registrar(conexao, *desistencia) for desistencia in desistencias)
+    return (linha["codigo"] if linha else None), encerradas
 
 
-def autorizar_visitante(apartamento: str, nome: str, data: str) -> None:
+def inserir_visitante(conexao: sqlite3.Connection, apartamento: str, nome: str, data: str) -> None:
     """Grava a autorização; repetir a mesma autorização não cria outra linha."""
+    conexao.execute(
+        "INSERT OR IGNORE INTO visitantes (apartamento, nome, data) VALUES (?, ?, ?)",
+        (apartamento, nome, data),
+    )
+
+
+def executar_uma_vez(
+    operacao: Operacao, efeito: Callable[[sqlite3.Connection, Operacao], dict[str, Any]]
+) -> dict[str, Any]:
+    """Executa a ação aprovada e guarda o resultado na mesma transação.
+
+    Se a operação já tem resultado, devolve o que está gravado e não executa nada.
+    """
     with _transacao() as conexao:
-        conexao.execute(
-            "INSERT OR IGNORE INTO visitantes (apartamento, nome, data) VALUES (?, ?, ?)",
-            (apartamento, nome, data),
-        )
+        linha = conexao.execute(
+            "SELECT resultado FROM operacoes WHERE sessao = ? AND confirmacao = ?", operacao.chave
+        ).fetchone()
+        if linha:
+            return json.loads(linha["resultado"])
+        resultado = efeito(conexao, operacao)
+        _registrar(conexao, operacao, resultado)
+    return resultado
+
+
+def _registrar(conexao: sqlite3.Connection, operacao: Operacao, resultado: dict[str, Any]) -> int:
+    """Grava o resultado definitivo; devolve 0 se a operação já tinha um."""
+    return conexao.execute(
+        "INSERT OR IGNORE INTO operacoes VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            *operacao.chave,
+            operacao.apartamento,
+            operacao.acao,
+            json.dumps(operacao.detalhes, ensure_ascii=False),
+            json.dumps(resultado, ensure_ascii=False),
+        ),
+    ).rowcount

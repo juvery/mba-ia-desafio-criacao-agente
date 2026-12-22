@@ -11,7 +11,7 @@ from . import condominio
 from .config import BANCO_SESSOES
 
 
-def _apagar_sessoes() -> None:
+def apagar_sessoes() -> None:
     if not BANCO_SESSOES.exists():
         return
     with closing(sqlite3.connect(BANCO_SESSOES, timeout=10)) as conexao, conexao:
@@ -23,6 +23,6 @@ def _apagar_sessoes() -> None:
 
 
 if __name__ == "__main__":
+    apagar_sessoes()  # antes dos dados: sem elas, nenhuma aprovação antiga pode ser retomada
     condominio.restaurar()
-    _apagar_sessoes()
     print("Reservas e visitantes restaurados; conversas apagadas.")

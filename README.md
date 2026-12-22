@@ -20,7 +20,7 @@ morador ─► API (aurora/api.py)
 | `assistente_aurora` (principal) | Entende o pedido e encaminha. Não tem tool que leia ou grave dados. | Recebe toda mensagem nova. | Um único ponto de triagem: a conversa nunca fica presa num especialista. |
 | `especialista_reservas` | Reserva, cancela, lista e consulta disponibilidade. | Transferência (`sub_agents`). | Precisa da conversa, para completar uma data que faltava, e de pausar a execução na sessão do morador, para a confirmação. |
 | `especialista_visitantes` | Autoriza e lista visitantes. | Transferência (`sub_agents`). | O mesmo motivo; separado de reservas para ter só as tools de que precisa. |
-| `especialista_regulamento` | Responde dúvidas lendo um capítulo por vez. | `AgentTool`. | Roda numa sessão própria e descartável: o que ele lê não entra na sessão do morador, só a resposta. |
+| `especialista_regulamento` | Localiza os artigos que respondem à dúvida, lendo um capítulo por vez. | `AgentTool`. | Roda numa sessão própria e descartável: nada do que ele lê ou escreve entra na sessão do morador. |
 
 Os agentes estão em [`aurora/agentes.py`](aurora/agentes.py). Três decisões que vieram dos testes:
 
@@ -40,13 +40,14 @@ Os agentes estão em [`aurora/agentes.py`](aurora/agentes.py). Três decisões q
 | [`aurora/conversas.py`](aurora/conversas.py) | Sessão persistida, Runners e confirmações |
 | [`aurora/agentes.py`](aurora/agentes.py) | Agentes, instruções e callbacks |
 | [`aurora/ferramentas.py`](aurora/ferramentas.py) | Tools |
+| [`aurora/recuperacao.py`](aurora/recuperacao.py) | Conclusão das aprovações interrompidas |
 | [`aurora/condominio.py`](aurora/condominio.py) | Banco do condomínio e suas restrições |
-| [`aurora/regulamento.py`](aurora/regulamento.py) | Divisão do regulamento em capítulos e filtro das respostas |
+| [`aurora/regulamento.py`](aurora/regulamento.py) | Capítulos, assunto da pergunta e escolha dos artigos |
 | [`aurora/restaurar.py`](aurora/restaurar.py) | Comando de restauração |
-| [`testes/test_garantias.py`](testes/test_garantias.py) | Testes sem chamar o Gemini |
+| [`testes/`](testes) | Testes sem chamar o Gemini |
 
-O armazenamento são dois arquivos SQLite em `var/`: `condominio.db`, com reservas e visitantes, e
-`sessoes.db`, com as sessões do ADK. Nenhum serviço externo é necessário.
+O armazenamento são dois arquivos SQLite em `var/`: `condominio.db`, com reservas, visitantes e o
+resultado das ações aprovadas, e `sessoes.db`, com as sessões do ADK. Nenhum serviço externo é necessário.
 
 ## Garantias
 
@@ -75,13 +76,28 @@ Um `id` fora dessa lista recebe `409` antes de qualquer execução. Uma trava po
 segunda resposta ao mesmo `id` esperar a primeira e já encontrá-la respondida. A rota só aceita
 `true` e `false` do JSON: `"on"` ou `1` recebem `422` e a pendência continua aberta.
 
-**Se o banco falhar na hora de gravar.** Com o banco do condomínio travado por mais de 10 segundos, a
-transação é desfeita e `banco_indisponivel` responde `200` dizendo que nada foi gravado. Aquela
-confirmação já foi respondida, então o reenvio recebe `409`; basta fazer o pedido de novo. Não há
-nova tentativa automática, de propósito: uma cobrança não deve aparecer depois que o morador foi
-avisado de que ela não aconteceu. O limite conhecido é a queda do processo entre o registro da
-resposta e a gravação: a aprovação se perde, sem reserva nem cobrança, e o pedido precisa ser
-refeito.
+**Se a gravação for interrompida.** A decisão do morador fica em `sessoes.db` antes de a ação gravar
+em `condominio.db`. Se o banco travar ou o processo cair nesse intervalo, a aprovação é concluída
+depois, sem novo pedido nem nova confirmação:
+
+- **Uma única execução** (`executar_uma_vez`, em [`aurora/condominio.py`](aurora/condominio.py)): a
+  ação e o resultado dela entram na mesma transação, na tabela `operacoes`, com a sessão e o `id` da
+  confirmação como chave. Repetir a operação devolve o resultado gravado, com o mesmo código de
+  reserva.
+- **Recuperação** ([`aurora/recuperacao.py`](aurora/recuperacao.py)): roda na subida da API e logo
+  depois de uma falha. Acha nos eventos as aprovações sem resultado e as executa em código, com os
+  dados que o morador aprovou, sem chamar o modelo. Se falhar, tenta de novo com espera de 1 a 30
+  segundos, até 20 operações por rodada.
+- **O que o morador lê:** na hora, que a aprovação foi recebida e que não precisa repetir o pedido.
+  O resultado entra depois como um evento da conversa, em `GET /sessoes/{session_id}/eventos`.
+- **O que nunca é gravado depois:** recusas, disputas perdidas, reservas canceladas pelo morador
+  (mesmo antes de a gravação acontecer, e por qualquer conversa do apartamento) e datas que já
+  passaram.
+
+Bases criadas antes desse mecanismo continuam valendo: a tabela é criada na subida e as confirmações
+sem resposta seguem abertas. Aprovações antigas que falharam não são reexecutadas, porque o morador
+foi orientado a refazer o pedido; elas não têm a marca `operacao`, que as novas levam. A recuperação
+supõe um único processo da API por banco, como no comando de subida abaixo.
 
 **A retomada.** O Runner escolhe quem continua a execução olhando o último evento da sessão. Com a
 sessão em SQLite e a transferência bloqueada, a aprovação ia para o agente principal e era
@@ -136,34 +152,39 @@ com o empate a ordem mudava a cada leitura.
 
 ### 4. O regulamento é consultado, não carregado
 
-**Onde:** `especialista_regulamento`, `AgentTool(especialista_regulamento)`,
-`_filtrar_regulamento` e `_limitar_regulamento` em [`aurora/agentes.py`](aurora/agentes.py);
-`sem_copias_alheias` em [`aurora/regulamento.py`](aurora/regulamento.py); `ler_capitulo` em
+**Onde:** `AgentTool(especialista_regulamento)` e `_so_o_assunto_perguntado` em
+[`aurora/agentes.py`](aurora/agentes.py); `trecho_para` em
+[`aurora/regulamento.py`](aurora/regulamento.py); `ler_capitulo` em
 [`aurora/ferramentas.py`](aurora/ferramentas.py).
 
 ```python
 tools=[AgentTool(especialista_regulamento)],
-after_tool_callback=_limitar_regulamento,
+after_tool_callback=_so_o_assunto_perguntado,
 ```
 
 **Por que não depende do modelo:** o `AgentTool` executa o especialista numa sessão em memória,
-separada e descartada no fim. O capítulo lido fica nela, mesmo que o modelo escolha o capítulo
-errado ou leia vários. Para a sessão do morador volta só a resposta, e ela passa por dois controles
-no código. O agente principal não recebe o regulamento nas instruções, e o especialista recebe só o
-índice de títulos.
+separada e descartada no fim. O capítulo lido fica nela, mesmo que o modelo leia vários. A resposta
+dele também não passa: antes de o ADK montar o evento, o código a troca por artigos copiados de
+`dados/regulamento.md`. Da resposta só se aproveitam os números dos artigos citados. O agente
+principal não recebe o regulamento nas instruções, e o especialista recebe só o índice de títulos.
 
-- **Filtro de cópias** (`sem_copias_alheias`): o capítulo da resposta é o do artigo que ela cita ou,
-  sem citação, o último lido. Uma frase com 8 ou mais palavras seguidas de outro capítulo é
-  descartada antes de sair da sessão do especialista. Se a resposta cita artigos de vários
-  capítulos, o limite passa a 12 palavras e vale para todos.
-- **Tamanho** (`_limitar_regulamento`): a resposta é cortada em 1.500 caracteres.
+`trecho_para` escolhe os artigos assim:
 
-O filtro reconhece cópia, não assunto: uma menção curta ou reescrita a outro tema ainda depende da
-instrução do especialista.
+1. **O assunto vem da mensagem do morador.** As palavras dos títulos dos capítulos e um vocabulário
+   curto ("cachorro", "barulho", "nadar") dizem de quais capítulos ela trata. "E aos sábados?" herda o
+   assunto da mensagem anterior.
+2. **O artigo mais próximo da pergunta entra sempre, e primeiro**, mesmo que o especialista não o
+   cite. Se a pergunta diz o período, só vai o inciso daquele período.
+3. **Um artigo citado só vale se for desse capítulo** ou se falar do assunto pelo nome.
+4. O total é limitado a 2.500 caracteres.
+
+**Limite conhecido:** quando a mensagem não usa nenhuma palavra que identifique um capítulo, um artigo
+indicado pelo especialista só vale se tiver alguma palavra própria da pergunta. Se nenhum tiver, o
+assistente pede que o morador diga o assunto.
 
 ### 5. Dois moradores, uma reserva
 
-**Onde:** índice `uma_reserva_por_area_e_data` e função `reservar` em
+**Onde:** índice `uma_reserva_por_area_e_data` e função `inserir_reserva` em
 [`aurora/condominio.py`](aurora/condominio.py).
 
 ```sql
@@ -172,7 +193,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uma_reserva_por_area_e_data
 ```
 
 **Por que não depende do modelo:** a exclusividade é uma restrição do banco e vale dentro do
-próprio `INSERT`. `reservar` não confere a agenda antes: tenta gravar, e a segunda gravação falha
+próprio `INSERT`. `inserir_reserva` não confere a agenda antes: tenta gravar, e a segunda gravação falha
 com `DataOcupada`, que a tool transforma numa resposta normal com status `200`. A conferência que
 existe em `reservar_area` é só cortesia, para não pedir confirmação de uma data já ocupada.
 
@@ -204,8 +225,8 @@ cp .env.example .env
 uv run python -m aurora.restaurar
 ```
 
-Volta reservas e visitantes ao estado de `dados/` e apaga as conversas, que falariam de reservas
-que não existem mais. Os arquivos de `dados/` nunca são alterados.
+Volta reservas e visitantes ao estado de `dados/` e apaga as conversas, que falariam de reservas que
+não existem mais, junto com as operações aprovadas. Rode com a API parada. Os arquivos de `dados/` nunca são alterados.
 
 **3. Suba a API:**
 
@@ -216,10 +237,11 @@ uv run python -m aurora.api
 Ela responde em `http://localhost:8000`. Para parar, Ctrl+C; para continuar de onde estava, suba de
 novo com o mesmo comando, sem restaurar.
 
-**Testes (opcional):** não precisam de chave e usam bancos temporários.
+**Testes (opcional):** não precisam de chave e usam bancos temporários. Levam cerca de um minuto,
+porque alguns encerram processos no meio da gravação e outros esperam o banco travado por 10 segundos.
 
 ```bash
-uv run python -m unittest discover -s testes
+uv run python -m unittest discover -s testes -v
 ```
 
 **Limite de chamadas:** cada mensagem faz de uma a quatro chamadas ao modelo, e a resposta a uma

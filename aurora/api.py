@@ -1,11 +1,9 @@
 """API do assistente. Suba com: uv run python -m aurora.api"""
 
-import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
-from weakref import WeakValueDictionary
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -14,7 +12,7 @@ from google.adk.sessions import Session
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field
 
-from . import condominio, conversas
+from . import condominio, conversas, recuperacao
 from .config import HOST, PORTA, exigir_chave
 
 registro = logging.getLogger("aurora")
@@ -23,14 +21,12 @@ registro = logging.getLogger("aurora")
 @asynccontextmanager
 async def _ciclo_de_vida(_: FastAPI) -> AsyncIterator[None]:
     condominio.preparar()
+    await recuperacao.retomar()
     yield
+    await recuperacao.parar()
 
 
 app = FastAPI(title="Assistente do Residencial Aurora", lifespan=_ciclo_de_vida)
-
-# Uma execução por vez em cada sessão: a segunda resposta à mesma confirmação espera a
-# primeira terminar e já a encontra respondida.
-_travas: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 class NovaSessao(BaseModel):
@@ -115,7 +111,7 @@ async def criar_sessao(corpo: NovaSessao) -> SessaoCriada:
 
 @app.post("/sessoes/{session_id}/mensagens")
 async def enviar_mensagem(session_id: str, corpo: Mensagem) -> RespostaAssistente:
-    async with _travas.setdefault(session_id, asyncio.Lock()):
+    async with conversas.trava(session_id):
         await _sessao_ou_404(session_id)
         async with _falhas_do_modelo():
             texto = await conversas.enviar_mensagem(session_id, corpo.texto)
@@ -124,13 +120,17 @@ async def enviar_mensagem(session_id: str, corpo: Mensagem) -> RespostaAssistent
 
 @app.post("/sessoes/{session_id}/confirmacoes")
 async def responder_confirmacao(session_id: str, corpo: RespostaConfirmacao) -> RespostaAssistente:
-    async with _travas.setdefault(session_id, asyncio.Lock()):
-        abertas = conversas.pendencias(await _sessao_ou_404(session_id))
+    async with conversas.trava(session_id):
+        sessao = await _sessao_ou_404(session_id)
+        abertas = conversas.pendencias(sessao)
         pendencia = next((p for p in abertas if p.id == corpo.id), None)
         if pendencia is None:
             raise HTTPException(409, "Não existe confirmação pendente com esse id nesta sessão.")
         async with _falhas_do_modelo():
-            texto = await conversas.responder_confirmacao(session_id, pendencia, corpo.confirmado)
+            if corpo.confirmado:
+                texto = await recuperacao.aprovar(sessao, pendencia)
+            else:
+                texto = await conversas.responder_confirmacao(session_id, pendencia, False)
         return await _montar_resposta(session_id, texto)
 
 
