@@ -47,7 +47,7 @@ class Mensagem(BaseModel):
 
 class RespostaConfirmacao(BaseModel):
     id: str
-    confirmado: bool
+    confirmado: bool = Field(strict=True)  # só true e false do JSON; "on" e 1 recebem 422
 
 
 class ConfirmacaoPendente(BaseModel):

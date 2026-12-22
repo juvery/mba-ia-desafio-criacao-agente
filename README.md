@@ -41,8 +41,9 @@ Os agentes estão em [`aurora/agentes.py`](aurora/agentes.py). Três decisões q
 | [`aurora/agentes.py`](aurora/agentes.py) | Agentes, instruções e callbacks |
 | [`aurora/ferramentas.py`](aurora/ferramentas.py) | Tools |
 | [`aurora/condominio.py`](aurora/condominio.py) | Banco do condomínio e suas restrições |
-| [`aurora/regulamento.py`](aurora/regulamento.py) | Divisão do regulamento em capítulos |
+| [`aurora/regulamento.py`](aurora/regulamento.py) | Divisão do regulamento em capítulos e filtro das respostas |
 | [`aurora/restaurar.py`](aurora/restaurar.py) | Comando de restauração |
+| [`testes/test_garantias.py`](testes/test_garantias.py) | Testes sem chamar o Gemini |
 
 O armazenamento são dois arquivos SQLite em `var/`: `condominio.db`, com reservas e visitantes, e
 `sessoes.db`, com as sessões do ADK. Nenhum serviço externo é necessário.
@@ -71,7 +72,16 @@ não muda esse valor. Quem decide se há cobrança é a taxa em `dados/areas.jso
 
 As pendências são calculadas a partir dos eventos gravados: pedidos de confirmação sem resposta.
 Um `id` fora dessa lista recebe `409` antes de qualquer execução. Uma trava por sessão faz a
-segunda resposta ao mesmo `id` esperar a primeira e já encontrá-la respondida.
+segunda resposta ao mesmo `id` esperar a primeira e já encontrá-la respondida. A rota só aceita
+`true` e `false` do JSON: `"on"` ou `1` recebem `422` e a pendência continua aberta.
+
+**Se o banco falhar na hora de gravar.** Com o banco do condomínio travado por mais de 10 segundos, a
+transação é desfeita e `banco_indisponivel` responde `200` dizendo que nada foi gravado. Aquela
+confirmação já foi respondida, então o reenvio recebe `409`; basta fazer o pedido de novo. Não há
+nova tentativa automática, de propósito: uma cobrança não deve aparecer depois que o morador foi
+avisado de que ela não aconteceu. O limite conhecido é a queda do processo entre o registro da
+resposta e a gravação: a aprovação se perde, sem reserva nem cobrança, e o pedido precisa ser
+refeito.
 
 **A retomada.** O Runner escolhe quem continua a execução olhando o último evento da sessão. Com a
 sessão em SQLite e a transferência bloqueada, a aprovação ia para o agente principal e era
@@ -126,8 +136,9 @@ com o empate a ordem mudava a cada leitura.
 
 ### 4. O regulamento é consultado, não carregado
 
-**Onde:** `especialista_regulamento`, `AgentTool(especialista_regulamento)` e
-`_limitar_regulamento` em [`aurora/agentes.py`](aurora/agentes.py); `ler_capitulo` em
+**Onde:** `especialista_regulamento`, `AgentTool(especialista_regulamento)`,
+`_filtrar_regulamento` e `_limitar_regulamento` em [`aurora/agentes.py`](aurora/agentes.py);
+`sem_copias_alheias` em [`aurora/regulamento.py`](aurora/regulamento.py); `ler_capitulo` em
 [`aurora/ferramentas.py`](aurora/ferramentas.py).
 
 ```python
@@ -137,9 +148,18 @@ after_tool_callback=_limitar_regulamento,
 
 **Por que não depende do modelo:** o `AgentTool` executa o especialista numa sessão em memória,
 separada e descartada no fim. O capítulo lido fica nela, mesmo que o modelo escolha o capítulo
-errado ou leia vários. Para a sessão do morador volta só a resposta, que o código corta em 1.500
-caracteres. O agente principal não recebe o regulamento nas instruções, e o especialista recebe só
-o índice de títulos.
+errado ou leia vários. Para a sessão do morador volta só a resposta, e ela passa por dois controles
+no código. O agente principal não recebe o regulamento nas instruções, e o especialista recebe só o
+índice de títulos.
+
+- **Filtro de cópias** (`sem_copias_alheias`): o capítulo da resposta é o do artigo que ela cita ou,
+  sem citação, o último lido. Uma frase com 8 ou mais palavras seguidas de outro capítulo é
+  descartada antes de sair da sessão do especialista. Se a resposta cita artigos de vários
+  capítulos, o limite passa a 12 palavras e vale para todos.
+- **Tamanho** (`_limitar_regulamento`): a resposta é cortada em 1.500 caracteres.
+
+O filtro reconhece cópia, não assunto: uma menção curta ou reescrita a outro tema ainda depende da
+instrução do especialista.
 
 ### 5. Dois moradores, uma reserva
 
@@ -195,6 +215,12 @@ uv run python -m aurora.api
 
 Ela responde em `http://localhost:8000`. Para parar, Ctrl+C; para continuar de onde estava, suba de
 novo com o mesmo comando, sem restaurar.
+
+**Testes (opcional):** não precisam de chave e usam bancos temporários.
+
+```bash
+uv run python -m unittest discover -s testes
+```
 
 **Limite de chamadas:** cada mensagem faz de uma a quatro chamadas ao modelo, e a resposta a uma
 confirmação não faz nenhuma. No nível gratuito, o

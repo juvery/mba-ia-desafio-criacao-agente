@@ -16,6 +16,7 @@ from . import condominio, ferramentas, regulamento
 from .config import MODELO_ESPECIALISTAS, MODELO_PRINCIPAL
 
 LIMITE_RESPOSTA_REGULAMENTO = 1500  # caracteres que podem voltar para a sessão
+SEM_RESPOSTA_SEGURA = "Não consegui responder só com o assunto perguntado. Peça para reformular a pergunta."
 
 
 def _modelo(nome: str) -> Gemini:
@@ -59,6 +60,31 @@ def _destacar_pedido_atual(callback_context: CallbackContext, llm_request: LlmRe
         return  # o modelo já está no meio do pedido, lendo o resultado de uma tool
     texto = "".join(parte.text or "" for parte in pedido.parts or [])
     llm_request.contents.append(types.UserContent(f"Pedido atual, o único a atender agora:\n{texto}"))
+
+
+def _filtrar_regulamento(
+    callback_context: CallbackContext, llm_response: LlmResponse
+) -> LlmResponse | None:
+    """Tira da resposta do especialista os trechos copiados de capítulos de outro assunto.
+
+    Roda na sessão descartável do especialista, antes de o texto voltar ao agente principal:
+    nenhum evento da sessão do morador chega a receber a resposta sem filtro.
+    """
+    partes = llm_response.content.parts if llm_response.content else None
+    texto = "".join(p.text for p in partes or [] if p.text and not p.thought)
+    if not texto:
+        return None
+    lidos = [
+        chamada.args.get("numero")
+        for evento in callback_context.session.events
+        for chamada in evento.get_function_calls()
+    ]
+    filtrado = regulamento.sem_copias_alheias(texto, lidos[-1] if lidos else None)
+    if filtrado == texto.strip():
+        return None
+    outras = [p for p in partes if p.thought or not p.text]
+    llm_response.content.parts = [*outras, types.Part(text=filtrado or SEM_RESPOSTA_SEGURA)]
+    return llm_response
 
 
 def _limitar_regulamento(
@@ -144,6 +170,7 @@ Você cuida das reservas das áreas comuns do Residencial Aurora.
     disallow_transfer_to_peers=True,
     before_model_callback=_destacar_pedido_atual,
     on_model_error_callback=_responder_sem_modelo,
+    on_tool_error_callback=ferramentas.banco_indisponivel,
 )
 
 especialista_visitantes = LlmAgent(
@@ -168,6 +195,7 @@ Você cuida das autorizações de entrada de visitantes do Residencial Aurora.
     disallow_transfer_to_peers=True,
     before_model_callback=_destacar_pedido_atual,
     on_model_error_callback=_responder_sem_modelo,
+    on_tool_error_callback=ferramentas.banco_indisponivel,
 )
 
 especialista_regulamento = LlmAgent(
@@ -190,6 +218,7 @@ Você responde dúvidas sobre o regulamento interno do Residencial Aurora.
 - Se o regulamento não tratar do assunto, diga isso. Não invente.
 """,
     tools=[ferramentas.ler_capitulo],
+    after_model_callback=_filtrar_regulamento,
 )
 
 assistente = LlmAgent(

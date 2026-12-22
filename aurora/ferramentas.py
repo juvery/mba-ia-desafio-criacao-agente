@@ -4,16 +4,21 @@ Nenhuma tool recebe apartamento. Ele vem do state da sessão, gravado uma única
 na criação, e nenhum código deste projeto o altera depois.
 """
 
+import logging
+import sqlite3
 import unicodedata
 from datetime import date
 from typing import Any
 
-from google.adk.tools import ToolContext
+from google.adk.tools import BaseTool, ToolContext
 from google.genai import types
 
 from . import condominio, regulamento
 
+registro = logging.getLogger("aurora")
+
 AVISO_PENDENTE = "Responda no pedido de confirmação do aplicativo; nada foi gravado ainda."
+SEM_ACESSO = "Não consegui acessar os dados do condomínio agora. Nada foi gravado; faça o pedido de novo."
 
 
 def _apartamento(contexto: ToolContext) -> str:
@@ -32,6 +37,20 @@ def mensagens_das_tools(partes: list[types.Part] | None) -> str:
         for parte in partes or []
         if parte.function_response and "mensagem" in (parte.function_response.response or {})
     )
+
+
+def banco_indisponivel(
+    tool: BaseTool, args: dict[str, Any], tool_context: ToolContext, error: Exception
+) -> dict[str, Any] | None:
+    """Banco travado vira uma resposta normal, no lugar de um erro de servidor.
+
+    Só ``OperationalError``: nela a transação foi desfeita, então "nada foi gravado" é
+    verdade. Qualquer outro erro segue adiante.
+    """
+    if not isinstance(error, sqlite3.OperationalError):
+        return None
+    registro.error("Banco do condomínio indisponível em %s: %s", tool.name, error)
+    return _resposta("falha", SEM_ACESSO)
 
 
 def em_reais(valor: float) -> str:
