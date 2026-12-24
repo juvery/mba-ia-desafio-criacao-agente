@@ -2,6 +2,9 @@
 
 O assunto é decidido aqui, pela pergunta do morador. O especialista só indica artigos: o texto que
 chega à conversa é sempre copiado de ``dados/regulamento.md``, nunca da resposta dele.
+
+A mensagem é dividida em partes, cada uma com a área, o assunto, os dias e se pede horário. Um
+artigo só entra se um mesmo parágrafo dele tratar do que a parte pergunta.
 """
 
 import math
@@ -9,11 +12,12 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
-from itertools import zip_longest
+from itertools import chain, zip_longest
 
 from .config import PASTA_DADOS
+from .dias import dias_citados
 
 LIMITE_DO_TRECHO = 2500  # caracteres que podem voltar para a sessão
 
@@ -24,25 +28,70 @@ TITULO_GENERICO = set(
 )
 # Como o morador fala -> como o regulamento escreve.
 VOCABULARIO = {
-    **dict.fromkeys(("cachorro", "cao", "cadela", "gato", "pet", "bicho"), "animal"),
+    **dict.fromkeys(
+        ("cachorro", "cao", "cadela", "gato", "pet", "bicho", "passaro", "coelho", "galinha"), "animal"
+    ),
     **dict.fromkeys(("barulho", "ruido", "barulhento"), "silencio"),
     **dict.fromkeys(("nadar", "mergulhar"), "piscina"),
-    **dict.fromkeys(("carro", "moto", "vaga", "bicicleta", "estacionar"), "garagem"),
+    **dict.fromkeys(("carro", "moto", "vaga", "bicicleta", "estacionar", "veiculo"), "garagem"),
     **dict.fromkeys(("musculacao", "ginastica"), "academia"),
-    **dict.fromkeys(("reciclar", "reciclavel"), "reciclagem"),
-    **dict.fromkeys(("furar", "furadeira"), "obra"),
+    **dict.fromkeys(("reciclar", "reciclavel", "reciclagem", "coleta", "residuo"), "lixo"),
+    **dict.fromkeys(("furar", "furadeira", "reforma", "reformar"), "obra"),
     **dict.fromkeys(("vender", "venda", "comercializar"), "comercial"),
+    **dict.fromkeys(("comer", "comida", "lanche", "lanchar"), "alimento"),
+    **dict.fromkeys(("crianca", "bebe", "filho"), "menor"),
+    **dict.fromkeys(("alugar", "aluguel"), "locacao"),
+    **dict.fromkeys(("avisar", "aviso", "informar"), "comunicar"),
+    **dict.fromkeys(("embalar", "embrulhar", "embrulhado"), "embalagem"),
+    **dict.fromkeys(("guardo", "guardar"), "guardada"),
+    "musica": "som",
+    "pintar": "pintura",
 }
+# Títulos de capítulo que são lugares; os outros, como "animal" e "obra", são assuntos.
+LUGARES = set(
+    "piscina academia brinquedoteca playground salao churrasqueira quadra garagem portaria".split()
+)
+NOME_DO_LUGAR = {"salao": "salão de festas"}
 PERIODO = set(
     "domingo sabado segunda terca quarta quinta sexta feriado semana noite manha tarde madrugada".split()
 )
 PEDE_HORARIO = set("hora horario abre abrem fecha fecham".split())
+# Pedem horário só quando a pergunta não traz outro assunto: "Quando a academia funciona?".
+SUGERE_HORARIO = set(
+    "funciona funcionam funcionamento aberta aberto abertura fechada fechado fechamento quando".split()
+)
+SUGERE_HORARIO_NO_TEXTO = re.compile(
+    r"\b(?:que|quais|qual|quantos) dias?\b|\b\d{1,2} ?(?:h\b|h\d\d|horas?\b|:\d\d|da (?:manhã|tarde|noite))",
+    re.IGNORECASE,
+)
+INTERVALO_DE_HORAS = re.compile(r"\b\d+h\b.*\b\d+h\b")
+CORTESIA = set(
+    "obrigado obrigada valeu entendi certo ola oi tudo bem bom boa favor perfeito legal beleza"
+    " quero queria gostaria saber dizer me diz".split()
+)
 # Sozinhas, estas palavras não dizem de que assunto a mensagem trata: "E aos sábados, abre?".
-SEM_ASSUNTO = PERIODO | PEDE_HORARIO | set(
+SEM_ASSUNTO = PERIODO | PEDE_HORARIO | SUGERE_HORARIO | CORTESIA | set(
     "ao dos das nos nas uma uns pelo pela para por com sem que qual quai quando quanto onde como"
     " ate mais entao tambem ainda mesmo posso pode podem podemo consigo tem ter ser sao esta fica"
     " permitido permitida proibido proibida obrigatorio regra condominio"
-    " funciona funcionam usar usado usada utilizar hoje amanha fim dia isso".split()
+    " usar usado usada utilizar fazer hoje amanha agora durante entre fim dia isso feira meu minha"
+    " quem ela ele dela dele treinar malhar tempo mas todo toda cada outro outra sempre muito".split()
+)
+# "E na academia?", "Pode cachorro?": só isto, além do tema, é uma pergunta que depende da anterior.
+SO_LIGACAO = PERIODO | CORTESIA | set(
+    "ao dos das nos nas uma uns pelo pela para com qual quai entao tambem ainda pode podem permitido"
+    " permitida proibido proibida meu minha feira dia fim final hoje amanha durante for ela ele dela"
+    " dele fazer mas".split()
+)
+# Começo de outra pergunta: "... e posso levar meu cachorro?".
+ABRE_PERGUNTA = set(
+    "posso pode podem podemo permitido permitida proibido proibida preciso precisa tem ter existe"
+    " qual quai quanto quanta como quando onde regra".split()
+)
+# O morador fala de estar num lugar sem dizer o nome dele: "E posso levar meu cachorro?".
+SUPOE_LUGAR = set(
+    "entrar entra levar leva ir trazer frequentar ficar passear la ali nela nele nessa nesse nesta"
+    " neste".split()
 )
 
 
@@ -134,29 +183,137 @@ def temas(texto: str) -> dict[str, int]:
     return {p: _capitulo_da_palavra()[p] for p in _palavras(texto) if p in _capitulo_da_palavra()}
 
 
-def _so_continua(texto: str) -> bool:
-    return all(p in SEM_ASSUNTO for p in _palavras(texto) if len(p) > 2)
+@dataclass(frozen=True)
+class Parte:
+    """Uma das perguntas da mensagem. ``dias`` é ``None`` se algum dia ficou sem identificar."""
+
+    texto: str
+    lugares: frozenset[str] = frozenset()
+    assuntos: frozenset[str] = frozenset()
+    pede_horario: bool = False
+    dias: frozenset[str] | None = frozenset()
+    interrogativa: bool = False
+
+    @property
+    def temas(self) -> frozenset[str]:
+        return self.lugares | self.assuntos
 
 
-def _assunto(pergunta: str, pedido: str, anteriores: Iterable[str]) -> tuple[dict[str, int], str]:
-    """Temas que a resposta pode tratar e o texto que serve para procurar o artigo.
+def _so_tem(texto: str, palavras: set[str]) -> bool:
+    return all(p in palavras for p in _palavras(texto) if len(p) > 2)
 
-    Vale o que o morador escreveu. ``pedido`` é a mesma pergunta reescrita pelo agente principal:
-    escolhe entre os temas do morador, quando ele fez mais de um pedido, ou completa uma mensagem
-    sem tema. ``anteriores`` são as mensagens do morador, da mais recente para a mais antiga.
+
+def _separar(mensagem: str) -> list[tuple[str, bool]]:
+    """As perguntas da mensagem e se cada uma está numa frase com "?".
+
+    "Terça e domingo" e "piscina e academia" continuam juntos; "o horário e posso levar cachorro"
+    vira duas.
     """
-    escritos, reescritos = temas(pergunta), temas(pedido)
-    if escritos:
-        comuns = {p: n for p, n in escritos.items() if n in reescritos.values()}
-        return comuns or escritos, pergunta
-    if _so_continua(pergunta):
-        for anterior in anteriores:
-            if not _so_continua(anterior):
-                if temas(anterior):
-                    sem_periodo = " ".join(p for p in _palavras(anterior) if p not in PERIODO)
-                    return temas(anterior), f"{sem_periodo} {pergunta}"
-                break
-    return reescritos, f"{pergunta} {pedido}"
+    perguntas: list[tuple[str, bool]] = []
+    for frase in re.split(r"(?<=[?!.;])\s+", mensagem):
+        pedacos = re.split(r"(\s*,\s*|\s+e\s+)", frase, flags=re.IGNORECASE)
+        for ligacao, pedaco in zip(["", *pedacos[1::2]], pedacos[::2], strict=True):
+            palavras = set(_palavras(pedaco))
+            ultima = perguntas[-1][0] if perguntas else ""
+            hora = bool(PEDE_HORARIO & palavras)
+            ja_pede = bool(PEDE_HORARIO & set(_palavras(ultima)))
+            outra = bool(ABRE_PERGUNTA & palavras) or (hora and (bool(temas(pedaco)) or not ja_pede))
+            incompleta = not temas(ultima) and (
+                _so_tem(ultima, SEM_ASSUNTO) or dias_citados(ultima) != frozenset()
+            )
+            if perguntas and (incompleta or not outra):
+                perguntas[-1] = (f"{ultima}{ligacao or ' '}{pedaco}", "?" in frase)
+            else:
+                perguntas.append((pedaco, "?" in frase))
+    return perguntas
+
+
+def _completar(parte: Parte, antes: list[Parte], segue_a_anterior: bool) -> list[Parte]:
+    """Traz da conversa só o que falta para entender a pergunta."""
+    if not antes:
+        return [parte]
+    so_ligacao = _so_tem(parte.texto, SO_LIGACAO | PEDE_HORARIO | parte.temas)
+    if so_ligacao or (not parte.temas and _so_tem(parte.texto, SEM_ASSUNTO)):
+        if parte.pede_horario and parte.temas:
+            return [parte]  # "Qual o horário da academia?" já diz tudo
+        if parte.assuntos:
+            bases = antes[-1:]
+        elif parte.lugares:  # "E na piscina?" repete tudo o que foi perguntado
+            bases = antes
+        else:  # "E aos sábados?"
+            bases = [p for p in antes if p.pede_horario] or antes[-1:]
+        return [_herdar(parte, base) for base in bases]
+    if segue_a_anterior and not parte.lugares and SUPOE_LUGAR & set(_palavras(parte.texto)):
+        for base in reversed(antes):
+            if base.lugares:
+                return [replace(parte, lugares=base.lugares)]
+    return [parte]
+
+
+def _herdar(parte: Parte, base: Parte) -> Parte:
+    """A pergunta ``base`` com o que ``parte`` trocou nela."""
+    assuntos, horario = parte.assuntos or base.assuntos, parte.pede_horario or base.pede_horario
+    if parte.pede_horario and base.lugares:  # "... e qual o horário?" é o do lugar
+        assuntos = parte.assuntos
+    elif parte.assuntos and base.lugares:  # "E cachorro?" já não é sobre o horário
+        horario = False
+    return replace(
+        parte,
+        texto=f"{base.texto} {parte.texto}",
+        lugares=parte.lugares or base.lugares,
+        assuntos=assuntos,
+        pede_horario=horario,
+        dias=base.dias if parte.dias == frozenset() else parte.dias,
+    )
+
+
+def _partes(mensagem: str, conversa: list[Parte], pedido: str = "") -> list[Parte]:
+    """As perguntas da mensagem, completadas pelas anteriores dela mesma ou da conversa."""
+    partes: list[Parte] = []
+    for texto, interrogativa in _separar(mensagem):
+        proprios = temas(texto)
+        parte = Parte(
+            texto=texto,
+            lugares=frozenset(proprios.keys() & LUGARES),
+            assuntos=frozenset(proprios.keys() - LUGARES),
+            pede_horario=bool(PEDE_HORARIO & set(_palavras(texto))),
+            dias=dias_citados(texto),
+            interrogativa=interrogativa,
+        )
+        nesta = [p for p in partes if p.temas]
+        antes = nesta or conversa
+        # Outra mensagem só continua a anterior se começar por "e" ou se o agente principal tiver
+        # completado o pedido com uma área que o morador já tinha citado.
+        citadas = {lugar for p in antes for lugar in p.lugares}
+        segue = bool(
+            nesta
+            or re.search(r"(?:^|[.!?;,])\s*(?:mas )?e\b", mensagem, re.IGNORECASE)
+            or citadas & temas(pedido).keys()
+        )
+        partes += _completar(parte, antes, segue)
+    return partes
+
+
+def _perguntas(mensagem: str, pedido: str, anteriores: Iterable[str]) -> list[Parte]:
+    """O que o morador quer saber, com o tema de cada parte sempre que ele puder ser reconhecido.
+
+    ``pedido`` é a mensagem reescrita pelo agente principal: só completa uma mensagem sem tema ou
+    descarta um pedido de outro tipo, como uma reserva, que nunca é uma frase com "?".
+    """
+    conversa: list[Parte] = []
+    for anterior in reversed(list(anteriores)):
+        conversa = [p for p in _partes(anterior, conversa) if p.temas]
+    partes = _partes(mensagem, conversa, pedido)
+    if not any(p.temas for p in partes):
+        do_pedido = [
+            replace(p, texto=f"{mensagem} {p.texto}", dias=dias_citados(f"{mensagem} {p.texto}"))
+            for p in _partes(pedido, [])
+        ]
+        return do_pedido or partes
+    if pedidos := temas(pedido).keys():
+        partes = [p for p in partes if p.interrogativa or p.temas & pedidos] or partes
+    # Sem tema, só fica o que for mesmo uma pergunta: "Sou novo aqui" não é.
+    return [p for p in partes if p.temas or ABRE_PERGUNTA & set(_palavras(p.texto))]
 
 
 # --- Escolha do trecho --------------------------------------------------------
@@ -167,8 +324,8 @@ def _frequencias() -> dict[int, Counter[str]]:
     return {numero: Counter(_raizes(artigo.texto)) for numero, artigo in artigos().items()}
 
 
-def _mais_proximo(capitulo: int, pergunta: str) -> Artigo:
-    """O artigo do capítulo com mais palavras da pergunta; as raras pesam mais (BM25)."""
+def _mais_proximo(candidatos: list[Artigo], pergunta: str) -> Artigo:
+    """O artigo com mais palavras da pergunta; as raras pesam mais (BM25)."""
     frequencias = _frequencias()
     media = sum(f.total() for f in frequencias.values()) / len(frequencias)
     procuradas = set(_raizes(pergunta))
@@ -183,54 +340,232 @@ def _mais_proximo(capitulo: int, pergunta: str) -> Artigo:
             if no_artigo[p]
         )
 
-    return max((a for a in artigos().values() if a.capitulo == capitulo), key=pontos)
+    return max(candidatos, key=pontos)
+
+
+@cache
+def _sem_valor() -> set[str]:
+    """Raízes que não ligam um artigo à pergunta: tema, período, termos de praxe e "levar"."""
+    palavras = PERIODO | TITULO_GENERICO | SUPOE_LUGAR | _capitulo_da_palavra().keys()
+    return {"<horario>", *(p[:6] for p in palavras)}
+
+
+def _em_comum(texto: str, pergunta: str, entre: Iterable[Artigo], parte: float) -> set[str]:
+    """Palavras próprias da pergunta que estão no texto e em até ``parte`` dos artigos ``entre``."""
+    frequencias = [_frequencias()[artigo.numero] for artigo in entre]
+    comuns = set(_raizes(pergunta)) & set(_raizes(texto)) - _sem_valor()
+    return {p for p in comuns if sum(p in f for f in frequencias) <= len(frequencias) * parte}
+
+
+def _proprias(texto: str, pergunta: str) -> set[str]:
+    return _em_comum(texto, pergunta, artigos().values(), 1 / 4)
 
 
 def _tem_palavra_em_comum(artigo: Artigo, pergunta: str) -> bool:
-    """Se o artigo tem uma palavra de conteúdo da pergunta; período e termos de praxe não contam."""
-    frequencias = _frequencias()
-    comuns = set(_raizes(pergunta)) & set(frequencias[artigo.numero])
-    comuns -= {"<horario>", *(p[:6] for p in PERIODO)}
-    return any(sum(p in f for f in frequencias.values()) <= len(frequencias) / 8 for p in comuns)
+    """Para um artigo de qualquer capítulo: a palavra precisa ser rara no regulamento."""
+    return bool(_em_comum(artigo.texto, pergunta, artigos().values(), 1 / 8))
 
 
-def _recortar(artigo: Artigo, pergunta: str) -> str:
-    """Texto do artigo; se a pergunta diz o período, só com os incisos daquele período."""
-    paragrafos = artigo.texto.replace("**", "").split("\n\n")
-    periodos = PERIODO & set(_palavras(pergunta))
-    incisos = {p for p in paragrafos if re.match(r"[IVXL]+\. ", p)}
-    do_periodo = {p for p in incisos if periodos & set(_palavras(p))}
-    if do_periodo:
-        paragrafos = [p for p in paragrafos if p not in incisos - do_periodo]
-    return "\n".join(p.strip() for p in paragrafos)
+def _tem_palavra_no_capitulo(artigo: Artigo, pergunta: str, alvo: frozenset[str]) -> bool:
+    """Para um artigo do capítulo do tema: basta a palavra não estar na maioria dos artigos dele."""
+    texto = "\n".join(_sobre(artigo, *alvo)) if len(alvo) == 1 else artigo.texto
+    irmaos = [a for a in artigos().values() if a.capitulo == artigo.capitulo]
+    return bool(_em_comum(texto, pergunta, irmaos, 1 / 2))
+
+
+def _tem_outro_assunto(parte: Parte) -> bool:
+    """Se a pergunta diz algo além do tema, do horário e das palavras de praxe."""
+    texto = re.sub(r"(sal(?:ão|ao|ões|oes)) de festas?", r"\1", parte.texto, flags=re.IGNORECASE)
+    return not _so_tem(texto, SEM_ASSUNTO | parte.temas)
+
+
+@cache
+def _paragrafos(numero: int) -> list[tuple[str, frozenset[str]]]:
+    """Parágrafos do artigo com os temas de cada um; um inciso vale junto com o caput."""
+    paragrafos = [p.strip() for p in artigos()[numero].texto.replace("**", "").split("\n\n")]
+    return [
+        (p, frozenset(temas(f"{paragrafos[0]} {p}" if _e_inciso(p) else p))) for p in paragrafos
+    ]
+
+
+def _e_inciso(paragrafo: str) -> bool:
+    return bool(re.match(r"[IVXL]+\. ", paragrafo))
+
+
+def _que_tratam(alvo: frozenset[str]) -> list[Artigo]:
+    """Artigos em que um mesmo parágrafo fala de tudo o que está em ``alvo``."""
+    return [
+        artigo
+        for artigo in artigos().values()
+        if any(alvo <= tratados for _, tratados in _paragrafos(artigo.numero))
+    ]
+
+
+def _que_dao_horario(alvo: frozenset[str]) -> list[Artigo]:
+    """Artigos do capítulo do tema com o ``alvo`` e um intervalo de horas no mesmo parágrafo."""
+    proprios = {_capitulo_da_palavra()[tema] for tema in alvo}
+    return [
+        artigo
+        for artigo in artigos().values()
+        if artigo.capitulo in proprios
+        and any(
+            alvo <= tratados and INTERVALO_DE_HORAS.search(texto)
+            for texto, tratados in _paragrafos(artigo.numero)
+        )
+    ]
+
+
+def _sobre(artigo: Artigo, tema: str) -> list[str]:
+    """Parágrafos do artigo que servem ao tema: os que tratam só de outra área não servem.
+
+    O art. 35 proíbe adolescentes no playground e, em outro parágrafo, cita a academia.
+    """
+    if tema not in LUGARES:
+        return [p for p, _ in _paragrafos(artigo.numero)]
+    return [p for p, tratados in _paragrafos(artigo.numero) if tema in tratados or not tratados & LUGARES]
+
+
+def _do_capitulo(tema: str) -> list[Artigo]:
+    """Artigos do capítulo do tema, sem os que tratam só de outra área do mesmo capítulo."""
+    capitulo = _capitulo_da_palavra()[tema]
+    return [a for a in artigos().values() if a.capitulo == capitulo and _sobre(a, tema)]
+
+
+Escolha = tuple[Artigo, frozenset[str]]  # o artigo e os temas que o justificam
+
+
+def _horarios(parte: Parte) -> tuple[list[Escolha], frozenset[str]]:
+    """Artigos que informam o horário do que foi perguntado e os temas que ficaram sem."""
+    if juntos := _que_dao_horario(parte.temas):
+        return [(a, parte.temas) for a in juntos], frozenset()
+    achados = {t: _que_dao_horario(frozenset({t})) for t in sorted(parte.temas)}
+    escolhas = [(a, frozenset({t})) for t, lista in achados.items() for a in lista]
+    return escolhas, frozenset(t for t, lista in achados.items() if not lista)
+
+
+def _regras(parte: Parte, citados: list[Artigo], arriscar: bool = True) -> list[Escolha]:
+    """Artigos sobre a área e o assunto juntos: o mais próximo da pergunta e os citados válidos.
+
+    Se algum artigo do capítulo tiver uma palavra própria da pergunta, como "exame", só valem os que
+    têm. Se nenhum tiver, vale a escolha do especialista: a regra pode usar outras palavras. Se a
+    pergunta for só o tema ("Posso ter um cachorro?"), entra também o artigo que abre o capítulo, a
+    não ser que ``arriscar`` seja falso.
+    """
+    outro_assunto = _tem_outro_assunto(parte)
+    if len(parte.temas) > 1 and _que_tratam(parte.temas):
+        alvos = [parte.temas]
+    elif parte.lugares and parte.assuntos:
+        alvos = [parte.assuntos | {lugar} for lugar in sorted(parte.lugares)]
+        # Nenhum artigo trata do assunto naquele lugar: vale a regra geral do assunto.
+        alvos = [a for a in alvos if _que_tratam(a)] or [frozenset({t}) for t in sorted(parte.assuntos)]
+    else:
+        alvos = [frozenset({t}) for t in sorted(parte.temas)]
+
+    escolhas: list[Escolha] = []
+    for alvo in alvos:
+        candidatos = _que_tratam(alvo) if len(alvo) > 1 else _do_capitulo(*alvo)
+        com_palavra = [a for a in candidatos if _tem_palavra_no_capitulo(a, parte.texto, alvo)]
+        if len(alvo) == 1:
+            candidatos = com_palavra or candidatos
+        validos = [a for a in citados if a in candidatos]
+        if len(alvo) > 1 or com_palavra:
+            validos.insert(0, _mais_proximo(candidatos, parte.texto))
+        elif not outro_assunto and arriscar:
+            validos.insert(0, candidatos[0])
+        elif not validos:
+            # A regra pode estar em outro capítulo: "Posso jogar lixo pela janela?".
+            validos = [a for a in citados if _tem_palavra_em_comum(a, parte.texto)]
+        escolhas += [(a, alvo) for a in validos]
+    return escolhas
+
+
+def _escolher(parte: Parte, citados: list[Artigo]) -> list[Escolha]:
+    if not parte.temas:
+        # Assunto fora do vocabulário: só um artigo citado que tenha alguma palavra da pergunta.
+        proximos = [a for a in citados if _tem_palavra_em_comum(a, parte.texto)]
+        return [(a, frozenset()) for a in proximos if a.capitulo == proximos[0].capitulo]
+    if parte.pede_horario:
+        escolhas, sem_horario = _horarios(parte)
+        assuntos = parte.assuntos & sem_horario
+        if parte.lugares and assuntos:  # "o horário da academia, pode cachorro?"
+            return escolhas + _regras(replace(parte, assuntos=assuntos), citados)
+        if sem_horario and _tem_outro_assunto(parte):  # "Até que horas posso dar festa no salão?"
+            resto = replace(parte, lugares=parte.lugares & sem_horario, assuntos=assuntos)
+            return escolhas + _regras(resto, citados, arriscar=False)
+        return escolhas
+    regras = _regras(parte, citados)
+    sugere = (
+        parte.dias != frozenset()
+        or bool(SUGERE_HORARIO & set(_palavras(parte.texto)))
+        or bool(SUGERE_HORARIO_NO_TEXTO.search(parte.texto))
+    )
+    if sugere and not any(_tem_palavra_no_capitulo(a, parte.texto, t) for a, t in regras):
+        # "Posso fazer obra no sábado?" pergunta pelo horário sem usar a palavra.
+        if horarios := _que_dao_horario(parte.temas):
+            outros = [e for e in regras if e[0] in citados] if _tem_outro_assunto(parte) else []
+            return [(a, parte.temas) for a in horarios] + outros
+    return regras
+
+
+def _recortar(artigo: Artigo, parte: Parte, alvo: frozenset[str]) -> set[str]:
+    """Parágrafos do artigo, só com os incisos que respondem à pergunta.
+
+    São os dos dias pedidos, os que juntam a área e o assunto ou os que têm uma palavra própria da
+    pergunta. Na dúvida, ou se os incisos escolhidos não cobrirem todos os dias, ficam todos.
+    """
+    dias = parte.dias
+    paragrafos = _paragrafos(artigo.numero)
+    servem = _sobre(artigo, *alvo) if len(alvo) == 1 else [p for p, _ in paragrafos]
+    incisos = [p for p in servem if _e_inciso(p)]
+    por_dia = {p: dias_citados(p) or frozenset() for p in incisos}
+    manter = incisos
+    if dias and all(por_dia.values()):
+        do_dia = [p for p in incisos if por_dia[p] & dias]
+        if dias <= frozenset().union(*(por_dia[p] for p in do_dia)):
+            manter = do_dia
+    elif len(alvo) > 1 and not alvo <= paragrafos[0][1]:
+        manter = [p for p, tratados in paragrafos if _e_inciso(p) and alvo <= tratados] or incisos
+    elif not any(por_dia.values()) and not _proprias(paragrafos[0][0], parte.texto):
+        manter = [p for p in incisos if _proprias(p, parte.texto)] or incisos
+    return {p for p, _ in paragrafos if not _e_inciso(p) or p in manter}
 
 
 def trecho_para(
     pergunta: str, indicacao: str, pedido: str = "", anteriores: Iterable[str] = ()
 ) -> str | None:
-    """Artigos do regulamento que tratam da pergunta, ou ``None`` se o assunto não ficou claro.
+    """Artigos do regulamento que respondem à pergunta, ou ``None`` se nenhum responder.
 
-    ``indicacao`` é a resposta do especialista, da qual só se aproveitam os artigos citados. Se a
-    pergunta tem tema, o artigo mais próximo dela entra primeiro, mesmo sem indicação, e um indicado
-    só vale se for do capítulo do tema ou se falar dele pelo nome. Sem tema reconhecido, valem os
-    indicados que têm alguma palavra da pergunta, limitados ao capítulo do primeiro.
+    ``indicacao`` é a resposta do especialista, da qual só se aproveitam os artigos citados.
+    ``anteriores`` são as mensagens do morador, da mais recente para a mais antiga.
+
+    Numa pergunta de horário, as citações não contam: entra o artigo em que a área e um intervalo de
+    horas estão no mesmo parágrafo. Nas outras, um citado precisa tratar da área e do assunto.
     """
     citados = artigos_citados(indicacao)
-    tema, procura = _assunto(pergunta, pedido, anteriores)
-    if tema:
-        por_capitulo = [
-            [_mais_proximo(n, procura), *(a for a in citados if a.capitulo == n)]
-            for n in dict.fromkeys(tema.values())
-        ]
-        escolhidos = [a for rodada in zip_longest(*por_capitulo) for a in rodada if a]
-        escolhidos += [a for a in citados if tema.keys() & set(_palavras(a.texto))]
-    else:
-        proximos = [a for a in citados if _tem_palavra_em_comum(a, procura)]
-        escolhidos = [a for a in proximos if a.capitulo == proximos[0].capitulo]
+    por_parte = [
+        [(artigo, parte, alvo) for artigo, alvo in _escolher(parte, citados)]
+        for parte in _perguntas(pergunta, pedido, anteriores)
+    ]
+    # Duas partes podem pedir incisos diferentes do mesmo artigo: vai a soma deles.
+    manter: dict[Artigo, set[str]] = {}
+    for artigo, parte, alvo in filter(None, chain(*zip_longest(*por_parte))):
+        manter.setdefault(artigo, set()).update(_recortar(artigo, parte, alvo))
 
     trechos: list[str] = []
-    for artigo in dict.fromkeys(escolhidos):
-        trecho = _recortar(artigo, procura)
+    for artigo, paragrafos in manter.items():
+        trecho = "\n".join(p for p, _ in _paragrafos(artigo.numero) if p in paragrafos)
         if sum(map(len, trechos)) + len(trecho) <= LIMITE_DO_TRECHO:
             trechos.append(trecho)
     return "\n\n".join(trechos) or None
+
+
+def areas_sem_horario(pergunta: str, pedido: str = "", anteriores: Iterable[str] = ()) -> list[str]:
+    """Áreas cujo horário o morador pediu e que o regulamento não informa."""
+    return sorted(
+        {
+            NOME_DO_LUGAR.get(tema, tema)
+            for parte in _perguntas(pergunta, pedido, anteriores)
+            if parte.pede_horario and not parte.assuntos and not _tem_outro_assunto(parte)
+            for tema in _horarios(parte)[1]
+        }
+    )

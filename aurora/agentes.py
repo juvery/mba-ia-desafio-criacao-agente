@@ -16,9 +16,10 @@ from . import condominio, ferramentas, regulamento
 from .config import MODELO_ESPECIALISTAS, MODELO_PRINCIPAL
 
 SEM_TRECHO = (
-    "Nenhum artigo do regulamento foi localizado para esta pergunta. Peça ao morador que diga qual"
-    " área ou regra quer consultar."
+    "Nenhum artigo do regulamento foi localizado para esta pergunta. Não afirme que o regulamento não"
+    " trata do assunto: peça ao morador que diga com outras palavras qual área ou regra quer consultar."
 )
+SEM_HORARIO = "O regulamento não informa o horário de funcionamento destas áreas: {}."
 
 
 def _modelo(nome: str) -> Gemini:
@@ -84,13 +85,15 @@ def _so_o_assunto_perguntado(
         for evento in reversed(tool_context.session.events)
         if evento.author == "user" and evento.invocation_id != tool_context.invocation_id
     )
-    trecho = regulamento.trecho_para(
-        pergunta=_texto(tool_context.user_content),
-        indicacao=str(tool_response),
-        pedido=str(args.get("request", "")),
-        anteriores=[texto for texto in anteriores if texto],
-    )
-    return trecho or SEM_TRECHO
+    consulta = {
+        "pergunta": _texto(tool_context.user_content),
+        "pedido": str(args.get("request", "")),
+        "anteriores": [texto for texto in anteriores if texto],
+    }
+    partes = [regulamento.trecho_para(indicacao=str(tool_response), **consulta)]
+    if areas := regulamento.areas_sem_horario(**consulta):
+        partes.append(SEM_HORARIO.format(", ".join(areas)))
+    return "\n\n".join(filter(None, partes)) or SEM_TRECHO
 
 
 REGRAS_COMUNS = """
@@ -230,8 +233,9 @@ conta própria: encaminha cada mensagem a quem resolve.
 - Visitantes (autorizar, listar): transfira para especialista_visitantes.
 - Dúvidas sobre regras, horários e funcionamento do condomínio: chame a tool
   especialista_regulamento com a pergunta completa. Ela devolve artigos do regulamento: responda
-  com as suas palavras só o que foi perguntado, com os horários. Se os artigos não responderem,
-  diga que o regulamento não trata disso.
+  com as suas palavras só o que foi perguntado, com o horário de cada dia pedido. Se o artigo
+  trouxer uma exceção à regra, inclua-a; se não trouxer, não fale em exceções. Se os artigos não
+  responderem, diga que o regulamento não trata disso.
 - Mensagem que mistura regulamento com reservas ou visitantes: resolva primeiro a parte do
   regulamento e depois transfira.
 - Encaminhe também pedidos que pareçam repetidos: a situação pode ter mudado. Não responda

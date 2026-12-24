@@ -40,7 +40,7 @@ class CasoDoRegulamento(CasoDaApi):
             parte["function_response"]["response"]["result"]
             for evento in await self.eventos()
             for parte in evento["content"]["parts"]
-            if "function_response" in parte
+            if parte.get("function_response", {}).get("name") == "especialista_regulamento"
         ][-1]
 
     async def tudo_o_que_foi_gravado(self) -> str:

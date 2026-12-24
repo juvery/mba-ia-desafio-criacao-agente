@@ -43,6 +43,7 @@ Os agentes estão em [`aurora/agentes.py`](aurora/agentes.py). Três decisões q
 | [`aurora/recuperacao.py`](aurora/recuperacao.py) | Conclusão das aprovações interrompidas |
 | [`aurora/condominio.py`](aurora/condominio.py) | Banco do condomínio e suas restrições |
 | [`aurora/regulamento.py`](aurora/regulamento.py) | Capítulos, assunto da pergunta e escolha dos artigos |
+| [`aurora/dias.py`](aurora/dias.py) | Dias da semana, intervalos e feriados citados num texto |
 | [`aurora/restaurar.py`](aurora/restaurar.py) | Comando de restauração |
 | [`testes/`](testes) | Testes sem chamar o Gemini |
 
@@ -170,17 +171,34 @@ principal não recebe o regulamento nas instruções, e o especialista recebe s�
 
 `trecho_para` escolhe os artigos assim:
 
-1. **O assunto vem da mensagem do morador.** As palavras dos títulos dos capítulos e um vocabulário
-   curto ("cachorro", "barulho", "nadar") dizem de quais capítulos ela trata. "E aos sábados?" herda o
-   assunto da mensagem anterior.
-2. **O artigo mais próximo da pergunta entra sempre, e primeiro**, mesmo que o especialista não o
-   cite. Se a pergunta diz o período, só vai o inciso daquele período.
-3. **Um artigo citado só vale se for desse capítulo** ou se falar do assunto pelo nome.
-4. O total é limitado a 2.500 caracteres.
+1. **A mensagem é dividida em perguntas**, cada uma com a área ("academia"), o assunto ("animais"), os
+   dias e se pede horário. As palavras vêm dos títulos dos capítulos e de um vocabulário curto
+   ("cachorro", "barulho", "furar"). "Qual o horário da academia e posso entrar com meu cachorro?" são
+   duas perguntas, e cada uma recebe o seu artigo.
+2. **Pergunta de horário recebe só o artigo que informa o horário**: a área e um intervalo de horas
+   precisam estar no mesmo parágrafo. As citações do especialista não contam. Se o regulamento não dá
+   o horário da área, como na churrasqueira, o código avisa isso ao assistente, sem enviar artigo.
+3. **Nas outras perguntas, a área e o assunto precisam estar no mesmo parágrafo.** "Cachorro na
+   academia" traz o art. 56; "cachorro na piscina", o inciso VI do art. 26. Se só houver a área ou o
+   assunto e algum artigo do capítulo tiver uma palavra própria da pergunta, como "exame", só valem os
+   que têm, inclusive entre os citados pelo especialista. De uma lista, vão só os incisos que
+   respondem.
+4. **Os dias são comparados como conjuntos** (`dias_citados`). "De segunda a sábado" inclui a terça, e
+   uma pergunta sobre terça e domingo recebe os dois incisos. Se o morador diz que o dia é feriado,
+   vale a regra de feriado. Se algum dia não puder ser identificado ("hoje", uma data), nenhum inciso
+   é retirado.
+5. **Uma continuação herda só o que falta.** Depois do horário da academia, "E aos sábados?" troca o
+   dia e "E posso levar meu cachorro?" aproveita a área, mas não o horário.
+6. O total é limitado a 2.500 caracteres.
 
-**Limite conhecido:** quando a mensagem não usa nenhuma palavra que identifique um capítulo, um artigo
-indicado pelo especialista só vale se tiver alguma palavra própria da pergunta. Se nenhum tiver, o
-assistente pede que o morador diga o assunto.
+**Limites conhecidos:**
+
+- O vocabulário é curto. Se a mensagem não usar nenhuma palavra que identifique um capítulo, um artigo
+  indicado só vale se tiver alguma palavra própria da pergunta. Sem nenhum, o assistente pede que o
+  morador diga o assunto.
+- Quando nenhuma palavra própria da pergunta aparece no capítulo, vale a escolha do especialista,
+  porque a regra pode usar outras palavras: "meu cachorro late muito" depende do artigo que fala em
+  "latidos". Nesse caso, uma citação errada do mesmo capítulo ainda pode entrar.
 
 ### 5. Dois moradores, uma reserva
 
@@ -239,9 +257,12 @@ novo com o mesmo comando, sem restaurar.
 
 **Testes (opcional):** não precisam de chave e usam bancos temporários. Levam cerca de um minuto,
 porque alguns encerram processos no meio da gravação e outros esperam o banco travado por 10 segundos.
+`test_regulamento.py` cobre a escolha dos artigos: cada pergunta de horário é repetida com cada um dos
+96 artigos indicado por engano, e os dias são conferidos um a um e aos pares.
 
 ```bash
 uv run python -m unittest discover -s testes -v
+uv run python -m unittest discover -s testes -p test_regulamento.py -v   # só o regulamento
 ```
 
 **Limite de chamadas:** cada mensagem faz de uma a quatro chamadas ao modelo, e a resposta a uma
