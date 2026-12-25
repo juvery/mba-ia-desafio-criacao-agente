@@ -357,6 +357,162 @@ class Continuacao(unittest.TestCase):
                 )
 
 
+class TemaAntesDaPergunta(unittest.TestCase):
+    """"E a piscina, até que horas funciona?" já diz tudo e não herda o assunto anterior."""
+
+    OBRA = "Posso fazer obra no sábado?"
+    CARRO = "Posso lavar o carro na garagem?"
+    ENCOMENDA = "Quanto tempo a portaria guarda encomenda?"
+    ACADEMIA = "Qual o horário da academia?"
+    CACHORRO = "Posso levar meu cachorro na academia?"
+
+    def conferir(self, casos: tuple) -> None:
+        for anterior, pergunta, certos in casos:
+            with self.subTest(anterior=anterior, pergunta=pergunta):
+                citacao = ", ".join(f"Art. {n}" for n in certos) or "nenhum artigo"
+                retorno = trecho(pergunta, citacao, pergunta, (anterior,))
+                self.assertEqual(sorted(numeros(retorno)), certos)
+
+    def test_pergunta_completa_nao_herda(self) -> None:
+        self.conferir((
+            (self.OBRA, "E a piscina, até que horas funciona no domingo?", [22]),
+            (self.CARRO, "E a mudança, que horas posso fazer no sábado?", [62]),
+            (self.ENCOMENDA, "E a obra, qual o horário permitido?", [70]),
+            (self.ACADEMIA, "E cachorro, posso ter no apartamento?", [52]),
+            (self.OBRA, "E na garagem, posso lavar o carro?", [79]),
+            (self.OBRA, "E a piscina? Até que horas funciona no domingo?", [22]),
+            (self.OBRA, "E a piscina e a academia, que horas fecham no domingo?", [22, 29]),
+            (self.OBRA, "A piscina, até que horas funciona no domingo?", [22]),
+            (self.OBRA, "E a piscina, no domingo, fecha que horas?", [22]),
+            (self.OBRA, "E a piscina, abre no domingo?", [22]),
+            (self.OBRA, "E a piscina, posso levar comida?", [26]),
+            (self.OBRA, "E a piscina, criança pode ir sozinha?", [24]),
+            (self.OBRA, "E a piscina, precisa de exame?", [23]),
+            (self.ACADEMIA, "E na mudança, posso usar o elevador social?", [63]),
+            (self.ACADEMIA, "E o cachorro, precisa de coleira?", [54]),
+            (self.OBRA, "E a quadra, qual o horário?", []),
+            (self.CARRO, "E quanto à mudança, que horas posso fazer no sábado?", [62]),
+            (self.ENCOMENDA, "E no caso da obra, qual o horário permitido?", [70]),
+            (self.OBRA, "Obrigado! E a piscina, até que horas funciona no domingo?", [22]),
+            ("Qual o horário da mudança?", "E a multa por atraso, de quanto é?", [11]),
+            ("Qual o horário da piscina?", "E mudança, dá para fazer no sábado?", [62]),
+            ("Qual o horário do playground?", "E o cachorro, pode ir no elevador?", [55]),
+        ))
+
+    def test_area_anunciada_e_assunto_na_pergunta(self) -> None:
+        self.conferir((
+            (self.OBRA, "E a academia, posso levar meu cachorro?", [56]),
+            (self.OBRA, "E a piscina, posso levar meu cachorro?", [26]),
+            (self.OBRA, "E cachorro, posso levar na academia?", [56]),
+        ))
+
+    def test_mensagem_incompleta_continua_herdando(self) -> None:
+        domingo = "Até que horas a piscina funciona aos domingos?"
+        self.conferir((
+            (self.ACADEMIA, "E posso levar meu cachorro?", [56]),
+            (self.ACADEMIA, "E cachorro, pode?", [56]),
+            (self.ACADEMIA, "Obrigado! E a piscina?", [22]),
+            (self.ACADEMIA, "E a piscina, no domingo?", [22]),
+            (self.ACADEMIA, "E a piscina, e a brinquedoteca?", [22, 33]),
+            (domingo, "E a academia?", [29]),
+            (self.CACHORRO, "E na piscina?", [26]),
+            (self.CACHORRO, "E a piscina, pode?", [26]),
+            (self.CACHORRO, "E a quadra, também não pode?", [56]),
+            (self.CACHORRO, "E sobre a piscina?", [26]),
+            (self.CACHORRO, "E no salão de festas?", [56]),
+            ("Posso fazer mudança na sexta?", "E a piscina no sábado?", [22]),
+        ))
+        sabado = trecho("E aos sábados?", "nenhum artigo", "E aos sábados?", (domingo,))
+        self.assertIn(SEGUNDA_A_SABADO, sabado)
+        self.assertNotIn(DOMINGO_E_FERIADO, sabado)
+
+    def test_a_area_anunciada_vale_so_para_a_propria_frase(self) -> None:
+        pergunta = "Qual o horário da academia? E a piscina, posso levar comida?"
+        retorno = trecho(pergunta, "Art. 29 e 26")
+        self.assertEqual(sorted(numeros(retorno)), [26, 29])
+        self.assertIn("consumir alimentos", retorno)
+        for pergunta, certos in (
+            ("A academia funciona aos domingos, e posso levar meu cachorro?", [29, 56]),
+            ("A piscina exige exame, e que horas fecha?", [22, 23]),
+        ):
+            self.assertEqual(sorted(numeros(trecho(pergunta))), certos)
+
+    def test_areas_diferentes_continuam_sendo_duas_perguntas(self) -> None:
+        self.conferir((
+            (self.CACHORRO, "E na quadra? E qual o horário da piscina?", [22, 56]),
+            (self.CACHORRO, "E na piscina? Qual o horário da academia?", [26, 29]),
+        ))
+
+    def test_pares_de_assuntos_diferentes(self) -> None:
+        """Cada pergunta depois de cada uma das outras, com o tema separado de seis formas."""
+        perguntas = {
+            22: ("a piscina", "até que horas funciona no domingo?"),
+            29: ("a academia", "qual é o horário?"),
+            62: ("a mudança", "que horas posso fazer no sábado?"),
+            70: ("a obra", "que horas posso fazer na quarta?"),
+            79: ("a garagem", "posso lavar o carro?"),
+            54: ("o cachorro", "precisa de coleira?"),
+            47: ("a portaria", "quanto tempo guarda encomenda?"),
+            40: ("a churrasqueira", "posso usar carvão?"),
+        }
+        formas = ("E {}, {}", "E {}: {}", "E {}? {}", "{}, {}", "E sobre {}, {}", "E {} - {}")
+        for (certo, (tema, resto)), (outro, antes) in product(perguntas.items(), repeat=2):
+            if certo == outro:
+                continue
+            for forma in formas:
+                pergunta = forma.format(tema, resto)
+                with self.subTest(antes=antes, pergunta=pergunta):
+                    retorno = trecho(pergunta, f"Art. {certo}", pergunta, ("Sobre {}, {}".format(*antes),))
+                    self.assertEqual(numeros(retorno), [certo])
+
+
+class SemTemaReconhecido(unittest.TestCase):
+    def test_artigo_com_todas_as_palavras_vence_a_citacao_errada(self) -> None:
+        pergunta = "Qual a multa por atraso no condomínio?"
+        for indicacao in ("Art. 11", "Art. 88, Art. 89, Art. 90", "Art. 88", "Art. 88 e 11", "Art. 91"):
+            with self.subTest(indicacao=indicacao):
+                retorno = trecho(pergunta, indicacao)
+                self.assertEqual(numeros(retorno), [11])
+                self.assertIn("O atraso sujeita o condômino a multa, juros", retorno)
+        self.assertEqual(numeros(trecho("Onde descarto óleo de cozinha?", "Art. 26")), [85])
+
+    def test_reescrita_do_agente_nao_muda_o_assunto(self) -> None:
+        """O agente principal reescreve a pergunta antes de chamar o especialista."""
+        for pedido in (
+            "multa por atraso",
+            "Qual é o valor da multa por atraso no pagamento da taxa de condomínio?",
+            "penalidade por atraso no condomínio",
+            "multas e penalidades por atraso de pagamento",
+            "infrações e penalidades: multa por atraso",
+            "multa",
+        ):
+            for indicacao in ("Art. 11", "Art. 88, Art. 89, Art. 90"):
+                with self.subTest(pedido=pedido, indicacao=indicacao):
+                    retorno = trecho("Qual a multa por atraso no condomínio?", indicacao, pedido)
+                    self.assertEqual(numeros(retorno), [11])
+
+    def test_perguntas_sobre_penalidades(self) -> None:
+        for pergunta, certo in (
+            ("Quais são as penalidades?", 88),
+            ("Como o síndico decide a penalidade de uma infração?", 89),
+            ("Quem comete infração leva advertência?", 88),
+        ):
+            with self.subTest(pergunta=pergunta):
+                self.assertIn(certo, numeros(trecho(pergunta, f"Art. {certo}")))
+
+    def test_citacao_certa_nao_e_trocada(self) -> None:
+        for pergunta, certo in (
+            ("Como recorrer de uma multa?", 91),
+            ("Posso recorrer da multa?", 91),
+            ("Onde jogo fora um computador velho?", 87),  # o art. 18 tem "jogos" e "fora"
+            ("Qual o valor da multa?", 88),
+            ("Onde descarto pilhas?", 85),
+            ("Posso pintar a parede do quarto?", 69),
+        ):
+            with self.subTest(pergunta=pergunta):
+                self.assertEqual(numeros(trecho(pergunta, f"Art. {certo}")), [certo])
+
+
 class NaConversa(CasoDoRegulamento):
     """Pela API, com o ADK e o SQLite reais; só a fala do modelo é simulada."""
 
@@ -381,6 +537,25 @@ class NaConversa(CasoDoRegulamento):
         retorno = await self.perguntar("E posso levar meu cachorro?", [5, 8], "Art. 29")
         self.assertEqual(numeros(retorno), [56])
         self.assertIn(CAES_GUIA, retorno)
+
+    async def test_assunto_anterior_nao_entra_com_o_tema_antes_da_pergunta(self) -> None:
+        await self.perguntar("Posso fazer obra no sábado?", [10], "Art. 70")
+        antes = len(await self.eventos())
+        retorno = await self.perguntar(
+            "E a piscina, até que horas funciona no domingo?", [4], "Art. 22"
+        )
+        self.assertEqual(numeros(retorno), [22])
+        self.assertNotIn("obra", str((await self.eventos())[antes:]))
+        self.assertNotIn("comunicada previamente à administração", await self.tudo_o_que_foi_gravado())
+
+    async def test_multa_por_atraso_com_citacao_errada(self) -> None:
+        retorno = await self.perguntar(
+            "Qual a multa por atraso no condomínio?", [13], "Art. 88, Art. 89, Art. 90"
+        )
+        self.assertEqual(numeros(retorno), [11])
+        gravado = await self.tudo_o_que_foi_gravado()
+        self.assertIn("O atraso sujeita", gravado)
+        self.assertNotIn("dez cotas", gravado)
 
     async def test_os_dois_assuntos_na_mesma_mensagem(self) -> None:
         retorno = await self.perguntar(

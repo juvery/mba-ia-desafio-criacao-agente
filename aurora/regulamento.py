@@ -26,6 +26,7 @@ TITULO_GENERICO = set(
     "disposicao geral final direito dever morador boa convivencia festa seguranca estimacao"
     " de do da dos das e".split()
 )
+TRANSVERSAL = {"infracao", "penalidade"}  # dão nome a um capítulo, mas servem a todos
 # Como o morador fala -> como o regulamento escreve.
 VOCABULARIO = {
     **dict.fromkeys(
@@ -69,19 +70,20 @@ CORTESIA = set(
     "obrigado obrigada valeu entendi certo ola oi tudo bem bom boa favor perfeito legal beleza"
     " quero queria gostaria saber dizer me diz".split()
 )
+ANUNCIA = set("sobre caso relacao respeito quanto falando".split())  # "E quanto à mudança, ..."
 # Sozinhas, estas palavras não dizem de que assunto a mensagem trata: "E aos sábados, abre?".
-SEM_ASSUNTO = PERIODO | PEDE_HORARIO | SUGERE_HORARIO | CORTESIA | set(
+SEM_ASSUNTO = PERIODO | PEDE_HORARIO | SUGERE_HORARIO | CORTESIA | ANUNCIA | set(
     "ao dos das nos nas uma uns pelo pela para por com sem que qual quai quando quanto onde como"
     " ate mais entao tambem ainda mesmo posso pode podem podemo consigo tem ter ser sao esta fica"
     " permitido permitida proibido proibida obrigatorio regra condominio"
     " usar usado usada utilizar fazer hoje amanha agora durante entre fim dia isso feira meu minha"
-    " quem ela ele dela dele treinar malhar tempo mas todo toda cada outro outra sempre muito".split()
+    " quem ela ele dela dele treinar malhar tempo mas todo toda cada outro outra sempre muito nao valor custa".split()
 )
 # "E na academia?", "Pode cachorro?": só isto, além do tema, é uma pergunta que depende da anterior.
-SO_LIGACAO = PERIODO | CORTESIA | set(
+SO_LIGACAO = PERIODO | CORTESIA | ANUNCIA | set(
     "ao dos das nos nas uma uns pelo pela para com qual quai entao tambem ainda pode podem permitido"
     " permitida proibido proibida meu minha feira dia fim final hoje amanha durante for ela ele dela"
-    " dele fazer mas".split()
+    " dele fazer mas nao".split()
 )
 # Começo de outra pergunta: "... e posso levar meu cachorro?".
 ABRE_PERGUNTA = set(
@@ -98,6 +100,7 @@ SUPOE_LUGAR = set(
 def _palavras(texto: str) -> list[str]:
     """Palavras em minúsculas, sem acento, no singular e no vocabulário do regulamento."""
     texto = unicodedata.normalize("NFKD", texto.lower()).encode("ascii", "ignore").decode()
+    texto = re.sub(r"\b(salao|saloes) de festas?\b", r"\1", texto)  # nome do lugar, não uma festa
     singular = (
         re.sub(r"(oes|aes|ais|eis|res|s)$", lambda fim: _SINGULAR[fim[0]], palavra)
         for palavra in re.findall(r"[a-z]{2,}", texto)
@@ -174,7 +177,7 @@ def _capitulo_da_palavra() -> dict[str, int]:
         palavra: numero
         for numero, (titulo, _) in capitulos().items()
         for palavra in _palavras(titulo.split(":", 1)[1])
-        if palavra not in TITULO_GENERICO
+        if palavra not in TITULO_GENERICO | TRANSVERSAL
     }
 
 
@@ -203,25 +206,65 @@ def _so_tem(texto: str, palavras: set[str]) -> bool:
     return all(p in palavras for p in _palavras(texto) if len(p) > 2)
 
 
+def _so_anuncia(texto: str) -> bool:
+    """Se o texto só diz o tema da pergunta que vem depois, como "E a piscina" ou "Quanto à obra"."""
+    ligacao = SO_LIGACAO - (ABRE_PERGUNTA - ANUNCIA)
+    return bool(temas(texto)) and _so_tem(texto, ligacao | temas(texto).keys())
+
+
+def _e_topico(anuncio: str, ligacao: str, pergunta: str) -> bool:
+    """Se o texto antes da vírgula é o tópico da pergunta: "E a multa por atraso, de quanto é?".
+
+    Com "e" no meio são duas perguntas: "A academia aceita cachorro, e que horas abre?".
+    """
+    com_e = ligacao.strip().lower() == "e" or re.match(r"e\b", pergunta, re.IGNORECASE)
+    return bool(anuncio) and not com_e and not SUGERE_HORARIO & set(_palavras(anuncio))
+
+
+def _cabe_no_anuncio(anuncio: str, pergunta: str) -> bool:
+    """A pergunta pode completar o anúncio com o que falta nele, mas não trocar a área ou o assunto."""
+    anunciados, novos = temas(anuncio).keys(), temas(pergunta).keys() - temas(anuncio).keys()
+    return not (anunciados & LUGARES and novos & LUGARES) and not (
+        anunciados - LUGARES and novos - LUGARES
+    )
+
+
+def _abre_pergunta(pedaco: str) -> bool:
+    return bool((ABRE_PERGUNTA | PEDE_HORARIO) & set(_palavras(pedaco)))
+
+
 def _separar(mensagem: str) -> list[tuple[str, bool]]:
     """As perguntas da mensagem e se cada uma está numa frase com "?".
 
     "Terça e domingo" e "piscina e academia" continuam juntos; "o horário e posso levar cachorro"
-    vira duas.
+    vira duas. "E a piscina, até que horas funciona?" é uma só: o tema anunciado fica com a pergunta.
     """
     perguntas: list[tuple[str, bool]] = []
     for frase in re.split(r"(?<=[?!.;])\s+", mensagem):
         pedacos = re.split(r"(\s*,\s*|\s+e\s+)", frase, flags=re.IGNORECASE)
-        for ligacao, pedaco in zip(["", *pedacos[1::2]], pedacos[::2], strict=True):
+        ligados = list(zip(["", *pedacos[1::2]], pedacos[::2], strict=True))
+        # O anúncio no começo da frase, seguido da pergunta dele, não se junta à frase anterior.
+        pergunta = next((n for n, (_, p) in enumerate(ligados) if _abre_pergunta(p)), 0)
+        anuncio = "".join(ligacao + p for ligacao, p in ligados[:pergunta])
+        tem_anuncio = _cabe_no_anuncio(anuncio, ligados[pergunta][1]) and (
+            _so_anuncia(anuncio) or _e_topico(anuncio, *ligados[pergunta])
+        )
+        if tem_anuncio:
+            ligados = [("", anuncio + "".join(ligados[pergunta])), *ligados[pergunta + 1 :]]
+        for n, (ligacao, pedaco) in enumerate(ligados):
             palavras = set(_palavras(pedaco))
             ultima = perguntas[-1][0] if perguntas else ""
             hora = bool(PEDE_HORARIO & palavras)
             ja_pede = bool(PEDE_HORARIO & set(_palavras(ultima)))
             outra = bool(ABRE_PERGUNTA & palavras) or (hora and (bool(temas(pedaco)) or not ja_pede))
-            incompleta = not temas(ultima) and (
-                _so_tem(ultima, SEM_ASSUNTO) or dias_citados(ultima) != frozenset()
-            )
-            if perguntas and (incompleta or not outra):
+            if _so_anuncia(ultima):  # "E a piscina? Até que horas funciona?"
+                falta = _cabe_no_anuncio(ultima, pedaco)
+            else:
+                falta = not temas(ultima) and (
+                    _so_tem(ultima, SEM_ASSUNTO) or dias_citados(ultima) != frozenset()
+                )
+            comeca = outra or (tem_anuncio and n == 0)
+            if perguntas and (falta or not comeca):
                 perguntas[-1] = (f"{ultima}{ligacao or ' '}{pedaco}", "?" in frase)
             else:
                 perguntas.append((pedaco, "?" in frase))
@@ -243,15 +286,29 @@ def _completar(parte: Parte, antes: list[Parte], segue_a_anterior: bool) -> list
         else:  # "E aos sábados?"
             bases = [p for p in antes if p.pede_horario] or antes[-1:]
         return [_herdar(parte, base) for base in bases]
-    if segue_a_anterior and not parte.lugares and SUPOE_LUGAR & set(_palavras(parte.texto)):
+    supoe_lugar = SUPOE_LUGAR & set(_palavras(parte.texto)) and not _diz_lugar(parte.texto)
+    if segue_a_anterior and not parte.lugares and supoe_lugar:
         for base in reversed(antes):
             if base.lugares:
                 return [replace(parte, lugares=base.lugares)]
     return [parte]
 
 
+def _diz_lugar(texto: str) -> bool:
+    """Se o texto já diz onde, mesmo fora do vocabulário: "no elevador", "na sacada"."""
+    return any(
+        palavra not in SEM_ASSUNTO | SUPOE_LUGAR
+        for trecho in re.findall(r"\b(?:n[oa]s?|pel[oa]s?|aos?)\s+(\w+)", texto.lower())
+        for palavra in _palavras(trecho)
+    )
+
+
 def _herdar(parte: Parte, base: Parte) -> Parte:
     """A pergunta ``base`` com o que ``parte`` trocou nela."""
+    if parte.assuntos and not any(_que_tratam(parte.assuntos | {lugar}) for lugar in base.lugares):
+        base = replace(base, lugares=frozenset())  # "E mudança?" não é sobre a piscina de antes
+    if parte.lugares and not any(_que_tratam(base.assuntos | {lugar}) for lugar in parte.lugares):
+        base = replace(base, assuntos=frozenset())  # nem "E a piscina no sábado?" sobre a mudança
     assuntos, horario = parte.assuntos or base.assuntos, parte.pede_horario or base.pede_horario
     if parte.pede_horario and base.lugares:  # "... e qual o horário?" é o do lugar
         assuntos = parte.assuntos
@@ -309,6 +366,10 @@ def _perguntas(mensagem: str, pedido: str, anteriores: Iterable[str]) -> list[Pa
             replace(p, texto=f"{mensagem} {p.texto}", dias=dias_citados(f"{mensagem} {p.texto}"))
             for p in _partes(pedido, [])
         ]
+        if not any(p.temas for p in do_pedido) and any(
+            _tem_palavra_em_comum(a, mensagem) for a in artigos().values()
+        ):
+            return partes  # as palavras do morador bastam; as da reescrita poderiam mudar o assunto
         return do_pedido or partes
     if pedidos := temas(pedido).keys():
         partes = [p for p in partes if p.interrogativa or p.temas & pedidos] or partes
@@ -357,6 +418,22 @@ def _em_comum(texto: str, pergunta: str, entre: Iterable[Artigo], parte: float) 
     return {p for p in comuns if sum(p in f for f in frequencias) <= len(frequencias) * parte}
 
 
+def _citados_pertinentes(citados: list[Artigo], pergunta: str) -> list[Artigo]:
+    """Citados com alguma palavra própria da pergunta, quando nada mais liga um capítulo a ela.
+
+    Um citado sai se outro artigo tiver todas as palavras que ele tem e mais alguma: para "multa por
+    atraso", o que fala de multa e atraso vence os que só falam de multa. Se cada um tiver palavras
+    diferentes, vale a escolha do especialista.
+    """
+    palavras = {a: _em_comum(a.texto, pergunta, artigos().values(), 1 / 8) for a in artigos().values()}
+    escolhidos: list[Artigo] = []
+    for citado in citados:
+        if palavras[citado]:
+            melhores = [a for a in palavras if palavras[a] > palavras[citado]]
+            escolhidos.append(_mais_proximo(melhores, pergunta) if melhores else citado)
+    return list(dict.fromkeys(escolhidos))
+
+
 def _proprias(texto: str, pergunta: str) -> set[str]:
     return _em_comum(texto, pergunta, artigos().values(), 1 / 4)
 
@@ -375,8 +452,7 @@ def _tem_palavra_no_capitulo(artigo: Artigo, pergunta: str, alvo: frozenset[str]
 
 def _tem_outro_assunto(parte: Parte) -> bool:
     """Se a pergunta diz algo além do tema, do horário e das palavras de praxe."""
-    texto = re.sub(r"(sal(?:ão|ao|ões|oes)) de festas?", r"\1", parte.texto, flags=re.IGNORECASE)
-    return not _so_tem(texto, SEM_ASSUNTO | parte.temas)
+    return not _so_tem(parte.texto, SEM_ASSUNTO | parte.temas)
 
 
 @cache
@@ -474,7 +550,7 @@ def _regras(parte: Parte, citados: list[Artigo], arriscar: bool = True) -> list[
             validos.insert(0, candidatos[0])
         elif not validos:
             # A regra pode estar em outro capítulo: "Posso jogar lixo pela janela?".
-            validos = [a for a in citados if _tem_palavra_em_comum(a, parte.texto)]
+            validos = _citados_pertinentes(citados, parte.texto)
         escolhas += [(a, alvo) for a in validos]
     return escolhas
 
@@ -482,7 +558,7 @@ def _regras(parte: Parte, citados: list[Artigo], arriscar: bool = True) -> list[
 def _escolher(parte: Parte, citados: list[Artigo]) -> list[Escolha]:
     if not parte.temas:
         # Assunto fora do vocabulário: só um artigo citado que tenha alguma palavra da pergunta.
-        proximos = [a for a in citados if _tem_palavra_em_comum(a, parte.texto)]
+        proximos = _citados_pertinentes(citados, parte.texto)
         return [(a, frozenset()) for a in proximos if a.capitulo == proximos[0].capitulo]
     if parte.pede_horario:
         escolhas, sem_horario = _horarios(parte)

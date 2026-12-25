@@ -188,14 +188,16 @@ principal não recebe o regulamento nas instruções, e o especialista recebe s�
    vale a regra de feriado. Se algum dia não puder ser identificado ("hoje", uma data), nenhum inciso
    é retirado.
 5. **Uma continuação herda só o que falta.** Depois do horário da academia, "E aos sábados?" troca o
-   dia e "E posso levar meu cachorro?" aproveita a área, mas não o horário.
+   dia e "E posso levar meu cachorro?" aproveita a área, mas não o horário. "E a piscina, até que horas
+   funciona?" já diz tudo e não herda nada da conversa.
 6. O total é limitado a 2.500 caracteres.
 
 **Limites conhecidos:**
 
 - O vocabulário é curto. Se a mensagem não usar nenhuma palavra que identifique um capítulo, um artigo
-  indicado só vale se tiver alguma palavra própria da pergunta. Sem nenhum, o assistente pede que o
-  morador diga o assunto.
+  indicado só vale se tiver alguma palavra própria da pergunta, e é trocado por outro que tenha as
+  mesmas e mais alguma: para "multa por atraso", o art. 11 vence os que só falam de multa. Sem nenhum,
+  o assistente pede que o morador diga o assunto.
 - Quando nenhuma palavra própria da pergunta aparece no capítulo, vale a escolha do especialista,
   porque a regra pode usar outras palavras: "meu cachorro late muito" depende do artigo que fala em
   "latidos". Nesse caso, uma citação errada do mesmo capítulo ainda pode entrar.
